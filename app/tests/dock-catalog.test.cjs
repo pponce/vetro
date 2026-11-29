@@ -316,3 +316,8 @@ console.log('PASS dock catalog: TV-Store takes the store pill when installed, un
     assert.equal(ytRow.allApps[0].viaShard, true, 'All-apps wrapper tile gets viaShard');
 }
 console.log('PASS dock catalog: YouTube wrapper and Cobalt app share Shard claims');
+// A custom tile uses Samsung Home as the fallback on every firmware.
+{
+ const built = catalog.build(catalog.parse('H|com.samsung.tv.coba.newhome'), {homeShortcut:{appId:'GlassHome1.Home',label:'Glass'}});
+ assert.match(catalog.tsv(built), /customhome\tGlass\tsys:GlassHome1.Home\tcom.samsung.tv.csfs/);
+}
