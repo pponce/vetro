@@ -7,6 +7,7 @@ from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
+import urllib.error
 import zipfile
 
 spec = importlib.util.spec_from_file_location('installer', Path(__file__).parents[1] / 'install-home-integration.py')
@@ -18,6 +19,7 @@ NATIVE = hashlib.sha256(b'compiled launcher').hexdigest()
 
 class InstallerTests(unittest.TestCase):
     def setUp(self):
+        m._verification_token = None
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
@@ -125,6 +127,76 @@ class InstallerTests(unittest.TestCase):
         self.assertIn('--partner', command)
         self.assertNotIn('--prepare', command)
         self.assertNotIn('uninstall', command)
+
+    def transport_status(self):
+        return {'app': {'sourceRevision': m.BASELINE}, 'agent': {'connected': True},
+                'sdbTunnel': {'listening': True, 'port': 26201}}
+
+    def transport_access(self):
+        return {'available': True, 'enabled': True, 'active': True, 'port': 26201}
+
+    def test_tv_store_ready_uses_relay_without_querying_vetro(self):
+        report = {}
+        relay = {'relay': {'enabled': True, 'listening': True, 'port': 26201, 'sessions': 0, 'error': None}}
+        with patch.object(m, 'request_json', return_value=relay), patch.object(m, 'vetro_json') as vetro:
+            m.installation_transport('192.0.2.10', report)
+        vetro.assert_not_called()
+        self.assertEqual(report['installationTransport'], 'tv-store-relay')
+
+    def test_tv_store_port_in_use_accepts_verified_vetro_tunnel(self):
+        report = {}
+        relay = {'relay': {'enabled': True, 'listening': False, 'port': None, 'sessions': 0, 'error': 'EADDRINUSE'}}
+        with patch.object(m, 'request_json', return_value=relay), \
+                patch.object(m, 'vetro_json', side_effect=[self.transport_status(), self.transport_access()]) as vetro:
+            m.installation_transport('192.0.2.10', report)
+        self.assertEqual(report['installationTransport'], 'vetro-sdb-tunnel')
+        self.assertTrue(report['tvStoreRelay']['bindErrorPresent'])
+        self.assertEqual([c.args[1] for c in vetro.call_args_list], ['/status', '/sdb-access'])
+        self.assertTrue(all(len(c.args) == 2 for c in vetro.call_args_list), 'preflight performs GET only')
+
+    def test_vetro_transport_works_when_tv_store_http_is_unavailable(self):
+        report = {}
+        with patch.object(m, 'request_json', side_effect=urllib.error.URLError('unavailable')), \
+                patch.object(m, 'vetro_json', side_effect=[self.transport_status(), self.transport_access()]):
+            m.installation_transport('192.0.2.10', report)
+        self.assertEqual(report['installationTransport'], 'vetro-sdb-tunnel')
+
+    def test_disabled_vetro_lan_is_actionable_and_not_changed(self):
+        access = dict(self.transport_access(), enabled=False, active=False)
+        with patch.object(m, 'request_json', return_value={'relay': {}}), \
+                patch.object(m, 'vetro_json', side_effect=[self.transport_status(), access]) as vetro, \
+                self.assertRaisesRegex(m.Stop, 'Allow SDB from the local network'):
+            m.installation_transport('192.0.2.10', {})
+        self.assertTrue(all(len(c.args) == 2 for c in vetro.call_args_list))
+
+    def test_vetro_missing_tunnel_or_root_or_wrong_port_is_rejected(self):
+        for status, access in [
+                (dict(self.transport_status(), sdbTunnel={'listening': False}), self.transport_access()),
+                (dict(self.transport_status(), agent={'connected': False}), self.transport_access()),
+                (self.transport_status(), dict(self.transport_access(), port=12345)),
+                (dict(self.transport_status(), app={}), self.transport_access())]:
+            with self.subTest(status=status, access=access), patch.object(m, 'request_json', return_value={'relay': {}}), \
+                    patch.object(m, 'vetro_json', side_effect=[status, access]), self.assertRaises(m.Stop):
+                m.installation_transport('192.0.2.10', {})
+
+    def test_busy_tv_store_is_not_bypassed(self):
+        relay = {'relay': {'enabled': True, 'listening': True, 'port': 26201, 'sessions': 1}}
+        with patch.object(m, 'request_json', return_value=relay), patch.object(m.time, 'monotonic', side_effect=[0, 16]), \
+                patch.object(m, 'vetro_json') as vetro, self.assertRaisesRegex(m.Stop, 'Another relay session'):
+            m.installation_transport('192.0.2.10', {})
+        vetro.assert_not_called()
+
+    def test_pairing_is_reused_in_memory_and_cannot_bypass_unauthorized_response(self):
+        denied = urllib.error.HTTPError('http://192.0.2.10:8099/status', 401, 'pair', {}, None)
+        token = 'c' * 64
+        with patch.dict(m.os.environ, {}, clear=True), patch.object(m.getpass, 'getpass', return_value='123456'), \
+                patch.object(m, 'request_json', side_effect=[denied, {'id': 'test-pair'}, {'ok': True, 'token': token},
+                              {'ok': True}, {'ok': True}]) as request, contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(m.vetro_json('192.0.2.10', '/status'), {'ok': True})
+            m.vetro_json('192.0.2.10', '/sdb-access')
+        self.assertEqual(request.call_count, 5)
+        self.assertEqual(request.call_args.kwargs['token'], token)
+        m._verification_token = None
 
     def test_verify_requires_running_revision_root_and_installed_hash(self):
         status = {'app': {'sourceRevision': REV, 'sourceDirty': False,

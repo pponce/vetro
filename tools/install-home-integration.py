@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Install one pinned Home integration through an existing TV-Store relay.
+"""Install one pinned Home integration through TV-Store or Vetro's SDB tunnel.
 
 Reuses the existing Partner signing profile and original Vetro package ID.
 An install attempt is recorded before submission; reruns verify that attempt.
@@ -38,6 +38,7 @@ SDK_URL = 'https://builds.dotnet.microsoft.com/dotnet/Sdk/10.0.404/dotnet-sdk-10
 SDK_SHA512 = '577d0eb17fec33d029104c5c63a1ab0accc3e28776274abef2218dbac5af18d2109b5406d26b31d76f5c245215e3ba0926a94c20246c672c41847c9e1eb1dc50'
 PACKAGE = 'vetro-home-integration-unsigned.wgt'
 PR_NUMBERS = [113, 117, 118, 119, 167]
+_verification_token = None
 
 
 class Stop(RuntimeError):
@@ -108,17 +109,65 @@ def verify_ci(revision, ci_run):
              'Installer safety tests', 'Build full unsigned Home integration package'}.issubset(passed), 'Required integration build checks are missing.')
 
 
-def idle_relay(tv):
+def vetro_json(tv, path, body=None, timeout=20):
+    global _verification_token
+    token = _verification_token or os.environ.get('VETRO_TOKEN') or None
+    require(token is None or re.fullmatch(r'[a-fA-F0-9]{64}', token), 'VETRO_TOKEN has an unexpected format.')
+    base = 'http://' + tv + ':8099'
+    try:
+        return request_json(base + path, body, token=token, timeout=timeout)
+    except urllib.error.HTTPError as error:
+        if error.code != 401:
+            raise
+    pair = request_json(base + '/auth/pair', {'name': 'Home integration verifier'})
+    require(isinstance(pair.get('id'), str), 'Pairing request was not accepted.')
+    print('Vetro requires pairing. Enter the code from Vetro on the TV here, not in chat.', flush=True)
+    code = getpass.getpass('TV pairing code: ')
+    answer = request_json(base + '/auth/confirm', {'id': pair['id'], 'code': code})
+    token = answer.get('token')
+    require(answer.get('ok') is True and isinstance(token, str) and re.fullmatch(r'[a-f0-9]{64}', token), 'Pairing was not confirmed.')
+    _verification_token = token
+    return request_json(base + path, body, token=token, timeout=timeout)
+
+
+def installation_transport(tv, report):
+    """Read documented status only; never change relay or LAN access settings."""
     deadline = time.monotonic() + 15
+    relay = {}
     while True:
-        relay = request_json('http://' + tv + ':8077/relay').get('relay') or {}
-        require(relay.get('enabled') is True and relay.get('listening') is True
-                and not relay.get('error') and relay.get('port') == 26201,
-                'Open TV-Store and enable its relay on port 26201.')
+        try:
+            relay = request_json('http://' + tv + ':8077/relay', timeout=5).get('relay') or {}
+        except (urllib.error.URLError, TimeoutError, ConnectionError, ValueError):
+            break
+        report['tvStoreRelay'] = {k: relay.get(k) for k in ['enabled', 'listening', 'port', 'sessions']}
+        report['tvStoreRelay']['bindErrorPresent'] = bool(relay.get('error'))
+        if not (relay.get('enabled') is True and relay.get('listening') is True
+                and not relay.get('error') and relay.get('port') == 26201):
+            break
         if type(relay.get('sessions')) is int and relay['sessions'] == 0:
+            report['installationTransport'] = 'tv-store-relay'
             return
         require(time.monotonic() < deadline, 'Another relay session is open. Close other TV installers/debug windows.')
         time.sleep(1)
+    # TV-Store documents that Vetro can own 26201, preventing its own relay
+    # from listening. Vetro's authenticated read API reports LAN admission.
+    try:
+        status = vetro_json(tv, '/status', timeout=10)
+        access = vetro_json(tv, '/sdb-access', timeout=10)
+    except (urllib.error.URLError, TimeoutError, ConnectionError, ValueError):
+        raise Stop('Neither TV-Store nor Vetro provided a ready SDB path. Open TV-Store Settings and check Connect from Apps2Samsung (sdb relay). If port 26201 is in use, open Vetro and wait for root to connect.') from None
+    tunnel = status.get('sdbTunnel') or {}
+    report['vetroSdbAccess'] = {k: access.get(k) for k in ['available', 'enabled', 'active', 'port']}
+    report['vetroSdbTunnel'] = {k: tunnel.get(k) for k in ['listening', 'port']}
+    require(bool((status.get('app') or {}).get('sourceRevision'))
+            and tunnel.get('listening') is True and tunnel.get('port') == 26201
+            and access.get('available') is True and access.get('port') == 26201,
+            'Vetro does not have a ready SDB tunnel. Open Vetro and wait for root to connect, or enable the TV-Store relay if its port is free.')
+    require(access.get('enabled') is True and access.get('active') is True,
+            'Vetro owns the SDB port, but LAN access is off. In Vetro, open Quick settings > General > Essential settings and turn on Allow SDB from the local network. Then rerun this script.')
+    require((status.get('agent') or {}).get('connected') is True,
+            'Vetro SDB access is available; wait for Vetro root to connect, then rerun.')
+    report['installationTransport'] = 'vetro-sdb-tunnel'
 
 
 def partner_profile(result):
@@ -307,26 +356,12 @@ def wait_for_enter(message, seconds=600):
 
 
 def verify_running(tv, revision, native_sha, report):
-    base = 'http://' + tv + ':8099'
-    token = os.environ.get('VETRO_TOKEN') or None
-    require(token is None or re.fullmatch(r'[a-fA-F0-9]{64}', token), 'VETRO_TOKEN has an unexpected format.')
     deadline = time.monotonic() + 300
-    paired = False
     while time.monotonic() < deadline:
         try:
-            status = request_json(base + '/status', token=token, timeout=10)
+            status = vetro_json(tv, '/status', timeout=10)
         except urllib.error.HTTPError as error:
-            if error.code != 401 or paired:
-                raise Stop('Vetro status access was refused; no reinstallation was attempted.') from None
-            pair = request_json(base + '/auth/pair', {'name': 'Home integration verifier'})
-            require(isinstance(pair.get('id'), str), 'Pairing request was not accepted.')
-            print('Vetro is asking to pair this verifier. Enter the code shown on the TV here, not in chat.', flush=True)
-            code = getpass.getpass('TV pairing code: ')
-            answer = request_json(base + '/auth/confirm', {'id': pair['id'], 'code': code})
-            token = answer.get('token')
-            require(answer.get('ok') is True and isinstance(token, str) and re.fullmatch(r'[a-f0-9]{64}', token), 'Pairing was not confirmed.')
-            paired = True
-            continue
+            raise Stop('Vetro status access was refused; no reinstallation was attempted.') from None
         except (urllib.error.URLError, TimeoutError, ConnectionError):
             time.sleep(5)
             continue
@@ -337,7 +372,7 @@ def verify_running(tv, revision, native_sha, report):
             require(info.get('sourceDirty') is False and info.get('homeIntegration', {}).get('nativeSha256') == native_sha,
                     'Running package metadata does not match the prepared integration.')
             command = 'for p in /opt/usr/home/owner/apps_rw/vetrotvapp/res/wgt/native/dock/tvlauncher-dotnet.dll /opt/usr/apps/vetrotvapp/res/wgt/native/dock/tvlauncher-dotnet.dll; do if [ -f "$p" ]; then sha256sum "$p"; fi; done'
-            result = request_json(base + '/exec', {'cmd': command}, token=token, timeout=30)
+            result = vetro_json(tv, '/exec', {'cmd': command}, timeout=30)
             text = result.get('output') or result.get('stdout') or ''
             hashes = re.findall(r'(?m)^([a-f0-9]{64})\s+/', text)
             require(result.get('ok') is True and result.get('exit_code') == 0 and not result.get('timed_out')
@@ -403,13 +438,14 @@ def main():
             native_sha = manifest['nativeSha256']
             report['packageSha256'] = manifest['packageSha256']
             report['nativeSha256'] = native_sha
-            print('Package and fresh native launcher verified. Checking TV-Store...', flush=True)
+            print('Package and fresh native launcher verified. Checking the TV installation connection...', flush=True)
             locator = project / 'vetro-install/bin/apps2samsung-beta.path'
             require(locator.is_file(), 'The saved Apps2Samsung CLI locator was not found.')
             cli = Path(locator.read_text().strip()).expanduser().resolve()
             require(cli.is_file() and os.access(cli, os.X_OK), 'The saved Apps2Samsung CLI is unavailable.')
             require(CLI_VERSION in checked([cli, '--version'], timeout=20), 'The saved CLI differs from the verified relay version.')
-            idle_relay(args.tv)
+            installation_transport(args.tv, report)
+            print('Connection: ' + report['installationTransport'], flush=True)
             certificate = json.loads(checked([cli, 'cert', '--partner', '--tv', args.tv,
                                               '--local-ip', args.local_ip, '--json'], timeout=90))
             duid, profile = partner_profile(certificate)
@@ -420,13 +456,13 @@ def main():
                 success = True
                 print('PREPARED: package and existing certificate verified; no install submitted.', flush=True)
                 return 0
-            idle_relay(args.tv)
+            installation_transport(args.tv, report)
             require(certificate_files(profile) == certificate_before, 'Signing profile changed during preparation.')
             write_json(attempt, {'revision': args.revision, 'nativeSha256': native_sha,
                                 'target': hashlib.sha256(args.tv.encode()).hexdigest(),
                                 'packageSha256': manifest['packageSha256'], 'startedAt': stamp})
             report['installAttemptedThisRun'] = True
-            print('Signing and installing once through TV-Store. Keep the TV on...', flush=True)
+            print('Signing and installing once through ' + report['installationTransport'] + '. Keep the TV on...', flush=True)
             result = run(install_command(cli, package, args.tv, args.local_ip, duid), timeout=360)
             report['cliExitCode'] = result.returncode
             try:

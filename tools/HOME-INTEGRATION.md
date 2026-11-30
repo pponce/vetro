@@ -31,8 +31,12 @@ existing project folder, an Apps2Samsung CLI locator at
 covering the target TV. The supported CLI version is
 `3.2.0-beta+48a04324a1981b0712690729b2f3d58755db8395`.
 
-Open TV-Store on the TV, enable its relay, and close other installer or debugger
-sessions. Keep Developer Mode Host PC IP set to `127.0.0.1`. Run the script with
+Open TV-Store on the TV and close other installer or debugger sessions. The
+installer accepts either TV-Store's ready idle relay or Vetro's ready SDB tunnel.
+If Vetro owns port 26201, enable **Allow SDB from the local network** in Vetro's
+Quick settings → General → Essential settings. TV-Store's relay cannot listen on
+that same port at the same time. The installer reads these settings and never
+changes them automatically. Keep Developer Mode Host PC IP set to `127.0.0.1`. Run the script with
 `--project-root`, `--tv`, `--local-ip`, `--revision`, `--ci-run`, and `--report-host`.
 The revision must identify this integration and its successful Source checks run.
 `--check-only` prepares and verifies the package and certificate without installing.
