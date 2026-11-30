@@ -2150,6 +2150,9 @@ namespace Launcher.Tests
             LauncherRegressionTests.Run();
             HomeGestureTests.Run();
             DoubleHomeSettingsTests.Run();
+            HomeKeyTests.Run();
+            HomeCloseGuardTests.Run();
+            HomeIntegrationTests.Run();
             Console.WriteLine(T.Checks + " checks, " + T.Failures + " failures");
             return T.Failures == 0 ? 0 : 1;
         }

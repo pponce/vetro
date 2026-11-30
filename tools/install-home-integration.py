@@ -1,0 +1,471 @@
+#!/usr/bin/env python3
+"""Install one pinned Home integration through an existing TV-Store relay.
+
+Reuses the existing Partner signing profile and original Vetro package ID.
+An install attempt is recorded before submission; reruns verify that attempt.
+No uninstall, settings reset, automatic TV reboot, or backup is performed.
+"""
+import argparse
+import datetime
+import fcntl
+import getpass
+import hashlib
+import ipaddress
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import select
+import shutil
+import subprocess
+import sys
+import tarfile
+import time
+import urllib.error
+import urllib.request
+import xml.etree.ElementTree as ET
+import zipfile
+
+REPO = 'pponce/vetro'
+API = 'https://api.github.com/repos/' + REPO
+BRANCH = 'integration/home-prs-0.7.3'
+BASELINE = '58970ce1f88a4bc87a4544f7386f692c66c7e2d2'
+CLI_VERSION = '3.2.0-beta+48a04324a1981b0712690729b2f3d58755db8395'
+ARTIFACT = 'vetro-home-integration-unsigned'
+SDK_VERSION = '10.0.404'
+SDK_URL = 'https://builds.dotnet.microsoft.com/dotnet/Sdk/10.0.404/dotnet-sdk-10.0.404-linux-x64.tar.gz'
+SDK_SHA512 = '577d0eb17fec33d029104c5c63a1ab0accc3e28776274abef2218dbac5af18d2109b5406d26b31d76f5c245215e3ba0926a94c20246c672c41847c9e1eb1dc50'
+PACKAGE = 'vetro-home-integration-unsigned.wgt'
+PR_NUMBERS = [113, 117, 118, 119, 167]
+
+
+class Stop(RuntimeError):
+    pass
+
+
+def require(value, message):
+    if not value:
+        raise Stop(message)
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise Stop('Unexpected HTTP redirect; stopped.')
+
+
+def request_json(url, body=None, token=None, timeout=20):
+    headers = {'Accept': 'application/json', 'User-Agent': 'vetro-home-integration-installer'}
+    data = None
+    if body is not None:
+        data = json.dumps(body).encode()
+        headers['Content-Type'] = 'application/json'
+    if token:
+        headers['Authorization'] = 'Bearer ' + token
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+    with opener.open(urllib.request.Request(url, data=data, headers=headers), timeout=timeout) as response:
+        data = response.read(8 * 1024 * 1024 + 1)
+    require(len(data) <= 8 * 1024 * 1024, 'Response exceeded its size limit.')
+    return json.loads(data)
+
+
+def run(command, timeout=120, cwd=None, env=None):
+    return subprocess.run([str(v) for v in command], stdin=subprocess.DEVNULL,
+                          capture_output=True, text=True, timeout=timeout, cwd=cwd, env=env)
+
+
+def checked(command, **kwargs):
+    result = run(command, **kwargs)
+    require(result.returncode == 0, Path(str(command[0])).name + ' failed (exit ' + str(result.returncode) + ').')
+    return result.stdout
+
+
+def write_json(path, value):
+    with path.open('x', encoding='utf-8') as output:
+        json.dump(value, output, indent=2)
+        output.write('\n')
+        output.flush()
+        os.fsync(output.fileno())
+
+
+def file_hash(path, algorithm='sha256'):
+    h = hashlib.new(algorithm)
+    with path.open('rb') as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b''):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def verify_ci(revision, ci_run):
+    result = request_json(API + '/actions/runs/' + str(ci_run))
+    require(result.get('head_sha') == revision and result.get('status') == 'completed'
+            and result.get('conclusion') == 'success', 'The pinned integration build has not passed CI.')
+    jobs = request_json(API + '/actions/runs/' + str(ci_run) + '/jobs?per_page=100').get('jobs', [])
+    check = [j for j in jobs if j.get('name') == 'check' and j.get('conclusion') == 'success']
+    require(len(check) == 1, 'The integration check job is not successful.')
+    passed = {s.get('name') for s in check[0].get('steps', []) if s.get('conclusion') == 'success'}
+    require({'Ecore child completion tests', 'Native launcher checks', 'Compile TV launcher from source',
+             'Installer safety tests', 'Build full unsigned Home integration package'}.issubset(passed), 'Required integration build checks are missing.')
+
+
+def idle_relay(tv):
+    deadline = time.monotonic() + 15
+    while True:
+        relay = request_json('http://' + tv + ':8077/relay').get('relay') or {}
+        require(relay.get('enabled') is True and relay.get('listening') is True
+                and not relay.get('error') and relay.get('port') == 26201,
+                'Open TV-Store and enable its relay on port 26201.')
+        if type(relay.get('sessions')) is int and relay['sessions'] == 0:
+            return
+        require(time.monotonic() < deadline, 'Another relay session is open. Close other TV installers/debug windows.')
+        time.sleep(1)
+
+
+def partner_profile(result):
+    duid = result.get('tvDuid')
+    require(result.get('ok') is True and isinstance(duid, str) and re.fullmatch(r'[A-Za-z0-9]{10,64}', duid),
+            'Could not verify the TV through the existing relay.')
+    profiles = [p for p in result.get('profiles', []) if p.get('level') == 'Partner'
+                and p.get('exists') is True and p.get('usable') is True
+                and duid.lower() in [str(v).lower() for v in p.get('duids', [])]]
+    require(len(profiles) == 1 and profiles[0].get('path'),
+            'No unique usable existing Partner certificate covers this TV. No certificate was created.')
+    return duid, Path(profiles[0]['path'])
+
+
+def certificate_files(profile):
+    result = {}
+    for name in ['author.p12', 'distributor.p12', 'password.txt']:
+        path = profile / name
+        require(path.is_file() and path.stat().st_size > 0, 'An existing signing-profile file is missing.')
+        result[name] = file_hash(path)
+    return result
+
+
+def verify_package(folder, revision):
+    manifest = json.loads((folder / 'manifest.json').read_text())
+    require(manifest.get('format') == 'vetro-home-integration-v1'
+            and manifest.get('sourceRevision') == revision and manifest.get('sourceDirty') is False
+            and manifest.get('version') == '0.7.3' and manifest.get('baseline') == BASELINE
+            and manifest.get('prs') == PR_NUMBERS and manifest.get('packageName') == PACKAGE,
+            'Package manifest does not match the requested integration.')
+    package = folder / PACKAGE
+    require(package.is_file() and package.stat().st_size <= 128 * 1024 * 1024, 'Package missing or too large.')
+    require(file_hash(package) == manifest.get('packageSha256'), 'Package checksum does not match its manifest.')
+    hashes = manifest.get('files')
+    require(isinstance(hashes, dict) and len(hashes) > 10, 'Package file manifest is invalid.')
+    require(isinstance(manifest.get('nativeSha256'), str) and re.fullmatch(r'[a-f0-9]{64}', manifest['nativeSha256']),
+            'Native payload identity is invalid.')
+    with zipfile.ZipFile(package) as archive:
+        names = archive.namelist()
+        require(len(set(names)) == len(names) and set(names) == set(hashes), 'Package entries do not match the manifest.')
+        require(sum(i.file_size for i in archive.infolist()) <= 256 * 1024 * 1024, 'Expanded package is too large.')
+        for name in names:
+            require(not name.startswith('/') and '..' not in Path(name).parts, 'Unsafe package path.')
+            require(hashlib.sha256(archive.read(name)).hexdigest() == hashes[name], 'Package entry checksum mismatch.')
+        config = ET.fromstring(archive.read('config.xml'))
+        apps = config.findall('{http://tizen.org/ns/widgets}application')
+        require(len(apps) == 1 and apps[0].get('id') == 'vetrotvapp.app'
+                and apps[0].get('package') == 'vetrotvapp', 'Unexpected Vetro package identity.')
+        require(hashes.get('native/dock/tvlauncher-dotnet.dll') == manifest.get('nativeSha256'), 'Native payload checksum mismatch.')
+        for name in ['service/home-double-press.js', 'service/root-agent.js', 'payload/SamsungTvRootAgent.dll']:
+            require(name in hashes, 'Full root integration is missing.')
+        code = archive.read('service/build-info.js').decode()
+        match = re.fullmatch(r"'use strict';\s*module\.exports = (\{.*\});\s*", code, re.S)
+        require(match is not None, 'Unexpected build metadata format.')
+        info = json.loads(match.group(1))
+        require(info.get('version') == '0.7.3' and info.get('sourceRevision') == revision and info.get('sourceDirty') is False
+                and info.get('homeIntegration', {}).get('prs') == PR_NUMBERS
+                and info.get('homeIntegration', {}).get('baseline') == BASELINE
+                and info.get('homeIntegration', {}).get('nativeSha256') == manifest['nativeSha256'],
+                'Package build identity is not verified.')
+    return package, manifest
+
+
+def build_environment(project):
+    env = {k: v for k, v in os.environ.items() if not k.startswith('VETRO_')}
+    env.update({'DOTNET_CLI_TELEMETRY_OPTOUT': '1', 'DOTNET_SKIP_FIRST_TIME_EXPERIENCE': '1',
+                'DOTNET_NOLOGO': '1', 'DOTNET_CLI_HOME': str(project / 'vetro-install/build-tools/cli-home')})
+    return env
+
+
+def dotnet_tool(project, env):
+    for candidate in [shutil.which('dotnet'), str(Path.home() / '.dotnet/dotnet')]:
+        if candidate and Path(candidate).is_file():
+            result = run([candidate, '--list-sdks'], timeout=30, env=env)
+            if result.returncode == 0 and re.search(r'^10\.0\.', result.stdout, re.M):
+                return candidate
+    require(platform.system() == 'Linux' and platform.machine() in ['x86_64', 'amd64'],
+            'Local source build requires a .NET 10 SDK on this platform.')
+    folder = project / 'vetro-install/build-tools' / ('dotnet-' + SDK_VERSION)
+    executable = folder / 'dotnet'
+    if executable.is_file():
+        require(checked([executable, '--version'], timeout=30, env=env).strip() == SDK_VERSION, 'Cached SDK identity differs.')
+        return executable
+    require(not folder.exists() or not any(folder.iterdir()), 'An incomplete SDK folder exists; retain it for review.')
+    folder.parent.mkdir(parents=True, exist_ok=True)
+    archive = folder.parent / ('dotnet-' + SDK_VERSION + '-linux-x64.tar.gz')
+    if not archive.exists():
+        print('Downloading the verified .NET build tools into the project folder (once)...', flush=True)
+        part = archive.with_suffix('.part')
+        try:
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+            with opener.open(SDK_URL, timeout=60) as response, part.open('wb') as output:
+                total = 0
+                while True:
+                    chunk = response.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    require(total <= 700 * 1024 * 1024, 'SDK download exceeds its limit.')
+                    output.write(chunk)
+                    if total % (32 * 1024 * 1024) == 0:
+                        print('Build tools downloaded: ' + str(total // (1024 * 1024)) + ' MiB', flush=True)
+            require(file_hash(part, 'sha512') == SDK_SHA512, 'Official SDK checksum verification failed.')
+            part.replace(archive)
+        finally:
+            part.unlink(missing_ok=True)
+    require(file_hash(archive, 'sha512') == SDK_SHA512, 'Cached SDK checksum verification failed.')
+    require(hasattr(tarfile, 'data_filter'), 'This source-build fallback requires a Python with safe tar extraction support.')
+    folder.mkdir(parents=True, exist_ok=True)
+    with tarfile.open(archive) as bundle:
+        bundle.extractall(folder, filter='data')
+    require(checked([executable, '--version'], timeout=30, env=env).strip() == SDK_VERSION, 'Extracted SDK identity differs.')
+    return executable
+
+
+def checkout(folder, revision):
+    source = folder / 'source'
+    if not source.exists():
+        checked(['git', 'clone', '--depth', '1', '--single-branch', '--branch', BRANCH,
+                 'https://github.com/' + REPO + '.git', source], timeout=600)
+    require(not checked(['git', '-C', source, 'status', '--porcelain'], timeout=30).strip(), 'Source folder has local edits; nothing overwritten.')
+    require(checked(['git', '-C', source, 'remote', 'get-url', 'origin'], timeout=30).strip()
+            == 'https://github.com/' + REPO + '.git', 'Unexpected source repository.')
+    actual = checked(['git', '-C', source, 'rev-parse', 'HEAD'], timeout=30).strip()
+    if actual != revision:
+        checked(['git', '-C', source, 'fetch', '--depth', '1', 'origin', revision], timeout=300)
+        checked(['git', '-C', source, 'checkout', '--detach', revision], timeout=30)
+    require(checked(['git', '-C', source, 'rev-parse', 'HEAD'], timeout=30).strip() == revision, 'Unexpected source revision.')
+    return source
+
+
+def prepare_package(project, folder, revision, ci_run, report):
+    artifact = folder / 'ci-package'
+    local = folder / 'local-package'
+    for candidate in [artifact, local]:
+        if (candidate / 'manifest.json').exists():
+            package, manifest = verify_package(candidate, revision)
+            report['packageOrigin'] = 'github-actions' if candidate == artifact else 'local-source-build'
+            return package, manifest
+    gh = shutil.which('gh')
+    if gh and run([gh, 'auth', 'status'], timeout=30).returncode == 0:
+        artifact.mkdir(exist_ok=True)
+        print('Downloading the checked integration package...', flush=True)
+        result = run([gh, 'run', 'download', str(ci_run), '--repo', REPO, '--name', ARTIFACT, '--dir', artifact], timeout=300)
+        if result.returncode == 0:
+            package, manifest = verify_package(artifact, revision)
+            report['packageOrigin'] = 'github-actions'
+            return package, manifest
+        print('Artifact download unavailable; building the same pinned source locally.', flush=True)
+    else:
+        print('Preparing the pinned source for one local build...', flush=True)
+    require(shutil.which('git') and shutil.which('node'), 'Existing git and node tools are required for the source-build fallback.')
+    source = checkout(folder, revision)
+    env = build_environment(project)
+    dotnet = dotnet_tool(project, env)
+    report['sdkVersion'] = checked([dotnet, '--version'], env=env, timeout=30).strip()
+    print('Compiling the TV launcher from the integrated source...', flush=True)
+    result = run([dotnet, 'build', 'dock/Launcher.csproj', '-c', 'Release', '-p:UseAppHost=false'], cwd=source, env=env, timeout=600)
+    (folder / 'native-build.log').write_text(result.stdout + result.stderr)
+    require(result.returncode == 0, 'Native compilation failed; see native-build.log in this build folder.')
+    checked(['node', 'tools/build-home-integration.cjs', local], cwd=source, env=env, timeout=120)
+    package, manifest = verify_package(local, revision)
+    report['packageOrigin'] = 'local-source-build'
+    return package, manifest
+
+
+def install_command(cli, package, tv, local_ip, duid):
+    return [str(cli), 'install', str(package), '--partner', '--duids', duid, '--own-id',
+            '--tv', tv, '--local-ip', local_ip, '--launch', '--yes', '--json', '--no-browser']
+
+
+def attempt_mode(attempt, revision, tv):
+    if not attempt.exists():
+        return 'install'
+    saved = json.loads(attempt.read_text())
+    require(saved.get('revision') == revision and saved.get('target') == hashlib.sha256(tv.encode()).hexdigest(),
+            'The install record belongs to a different build or TV.')
+    return 'verify'
+
+
+def wait_for_enter(message, seconds=600):
+    print(message, flush=True)
+    require(sys.stdin.isatty(), 'Interactive terminal required. Rerun in the Mint SSH terminal to verify.')
+    ready, _, _ = select.select([sys.stdin], [], [], seconds)
+    require(bool(ready) and sys.stdin.readline() != '', 'Verification paused; rerun this script to resume without reinstalling.')
+
+
+def verify_running(tv, revision, native_sha, report):
+    base = 'http://' + tv + ':8099'
+    token = os.environ.get('VETRO_TOKEN') or None
+    require(token is None or re.fullmatch(r'[a-fA-F0-9]{64}', token), 'VETRO_TOKEN has an unexpected format.')
+    deadline = time.monotonic() + 300
+    paired = False
+    while time.monotonic() < deadline:
+        try:
+            status = request_json(base + '/status', token=token, timeout=10)
+        except urllib.error.HTTPError as error:
+            if error.code != 401 or paired:
+                raise Stop('Vetro status access was refused; no reinstallation was attempted.') from None
+            pair = request_json(base + '/auth/pair', {'name': 'Home integration verifier'})
+            require(isinstance(pair.get('id'), str), 'Pairing request was not accepted.')
+            print('Vetro is asking to pair this verifier. Enter the code shown on the TV here, not in chat.', flush=True)
+            code = getpass.getpass('TV pairing code: ')
+            answer = request_json(base + '/auth/confirm', {'id': pair['id'], 'code': code})
+            token = answer.get('token')
+            require(answer.get('ok') is True and isinstance(token, str) and re.fullmatch(r'[a-f0-9]{64}', token), 'Pairing was not confirmed.')
+            paired = True
+            continue
+        except (urllib.error.URLError, TimeoutError, ConnectionError):
+            time.sleep(5)
+            continue
+        info = status.get('app') or {}
+        report['runningRevision'] = info.get('sourceRevision')
+        report['rootConnected'] = (status.get('agent') or {}).get('connected') is True
+        if info.get('sourceRevision') == revision and report['rootConnected']:
+            require(info.get('sourceDirty') is False and info.get('homeIntegration', {}).get('nativeSha256') == native_sha,
+                    'Running package metadata does not match the prepared integration.')
+            command = 'for p in /opt/usr/home/owner/apps_rw/vetrotvapp/res/wgt/native/dock/tvlauncher-dotnet.dll /opt/usr/apps/vetrotvapp/res/wgt/native/dock/tvlauncher-dotnet.dll; do if [ -f "$p" ]; then sha256sum "$p"; fi; done'
+            result = request_json(base + '/exec', {'cmd': command}, token=token, timeout=30)
+            text = result.get('output') or result.get('stdout') or ''
+            hashes = re.findall(r'(?m)^([a-f0-9]{64})\s+/', text)
+            require(result.get('ok') is True and result.get('exit_code') == 0 and not result.get('timed_out')
+                    and bool(hashes) and set(hashes) == {native_sha}, 'Service revision matches, but the installed launcher file hash was not confirmed.')
+            report['runningServiceVerified'] = True
+            report['installedNativeHashVerified'] = True
+            return
+        time.sleep(5)
+    raise Stop('The requested running revision and connected root were not confirmed. Rerun after opening Vetro; the install will not repeat.')
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--project-root', required=True)
+    parser.add_argument('--tv', required=True)
+    parser.add_argument('--local-ip', required=True)
+    parser.add_argument('--revision', required=True)
+    parser.add_argument('--ci-run', required=True, type=int)
+    parser.add_argument('--report-host', required=True)
+    parser.add_argument('--check-only', action='store_true')
+    args = parser.parse_args()
+    print('=== Vetro Home integration START ===', flush=True)
+    report = {'targetRevision': args.revision, 'ciRun': args.ci_run, 'prs': PR_NUMBERS,
+              'installAttemptedThisRun': False, 'installationConfirmed': False,
+              'runningServiceVerified': False, 'installedNativeHashVerified': False,
+              'hardwareAcceptancePending': True, 'errors': []}
+    report_path = None
+    lock = None
+    success = False
+    try:
+        os.umask(0o077)
+        require(re.fullmatch(r'[a-f0-9]{40}', args.revision), 'Invalid pinned revision.')
+        for address in [args.tv, args.local_ip]:
+            ipaddress.IPv4Address(address)
+        require(re.fullmatch(r'[A-Za-z0-9_.-]+@[A-Za-z0-9_.-]+', args.report_host), 'Invalid report host.')
+        project = Path(args.project_root).expanduser().resolve()
+        require(project.is_dir() and ' ' not in str(project), 'Use the existing project folder without spaces.')
+        folder = project / 'vetro-install' / ('home-integration-073-' + args.revision[:12])
+        folder.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%S%fZ')
+        report_path = folder / ('report-' + stamp + '.json')
+        lock = (folder / 'install.lock').open('a')
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise Stop('Another integration installer is running.') from None
+        attempt = folder / 'install-attempt.json'
+        mode = attempt_mode(attempt, args.revision, args.tv)
+        if mode == 'verify':
+            saved = json.loads(attempt.read_text())
+            native_sha = saved['nativeSha256']
+            require(isinstance(native_sha, str) and re.fullmatch(r'[a-f0-9]{64}', native_sha), 'Invalid recorded launcher identity.')
+            report['nativeSha256'] = native_sha
+            report['packageSha256'] = saved.get('packageSha256')
+            report['priorInstallAttemptFound'] = True
+            require(not args.check_only, 'An install is already recorded. Rerun without --check-only to verify it.')
+            print('An installation was already submitted. This run only verifies it.', flush=True)
+            wait_for_enter('Open Vetro after a full TV restart. Wait for root to connect, then press Enter here.')
+        else:
+            print('Checking the exact integration revision and successful build...', flush=True)
+            verify_ci(args.revision, args.ci_run)
+            package, manifest = prepare_package(project, folder, args.revision, args.ci_run, report)
+            native_sha = manifest['nativeSha256']
+            report['packageSha256'] = manifest['packageSha256']
+            report['nativeSha256'] = native_sha
+            print('Package and fresh native launcher verified. Checking TV-Store...', flush=True)
+            locator = project / 'vetro-install/bin/apps2samsung-beta.path'
+            require(locator.is_file(), 'The saved Apps2Samsung CLI locator was not found.')
+            cli = Path(locator.read_text().strip()).expanduser().resolve()
+            require(cli.is_file() and os.access(cli, os.X_OK), 'The saved Apps2Samsung CLI is unavailable.')
+            require(CLI_VERSION in checked([cli, '--version'], timeout=20), 'The saved CLI differs from the verified relay version.')
+            idle_relay(args.tv)
+            certificate = json.loads(checked([cli, 'cert', '--partner', '--tv', args.tv,
+                                              '--local-ip', args.local_ip, '--json'], timeout=90))
+            duid, profile = partner_profile(certificate)
+            certificate_before = certificate_files(profile)
+            report['existingPartnerCertificateVerified'] = True
+            if args.check_only:
+                report['preparationComplete'] = True
+                success = True
+                print('PREPARED: package and existing certificate verified; no install submitted.', flush=True)
+                return 0
+            idle_relay(args.tv)
+            require(certificate_files(profile) == certificate_before, 'Signing profile changed during preparation.')
+            write_json(attempt, {'revision': args.revision, 'nativeSha256': native_sha,
+                                'target': hashlib.sha256(args.tv.encode()).hexdigest(),
+                                'packageSha256': manifest['packageSha256'], 'startedAt': stamp})
+            report['installAttemptedThisRun'] = True
+            print('Signing and installing once through TV-Store. Keep the TV on...', flush=True)
+            result = run(install_command(cli, package, args.tv, args.local_ip, duid), timeout=360)
+            report['cliExitCode'] = result.returncode
+            try:
+                answer = json.loads(result.stdout)
+            except ValueError:
+                answer = {}
+            report['installationConfirmed'] = (result.returncode == 0 and answer.get('ok') is True
+                                               and answer.get('appId') == 'vetrotvapp.app'
+                                               and answer.get('packageId') == 'vetrotvapp')
+            report['launchConfirmed'] = answer.get('launched') is True
+            report['signingProfileUnchanged'] = certificate_files(profile) == certificate_before
+            require(report['installationConfirmed'], 'Install result is unresolved. Do not uninstall or repeat it; restart the TV and rerun this script to verify.')
+            require(report['signingProfileUnchanged'], 'Install accepted, but the signing profile changed unexpectedly. Retain this report.')
+            print('INSTALLED. The running service still needs to be checked after a full restart.', flush=True)
+            wait_for_enter('Open Vetro once, then unplug the TV for 30 seconds. Turn it on, wait about 90 seconds, and open Vetro again. Keep Developer Mode Host PC IP at 127.0.0.1. Press Enter here when ready.')
+        print('Verifying the running revision, connected root and installed launcher hash...', flush=True)
+        verify_running(args.tv, args.revision, native_sha, report)
+        success = True
+        print('VERIFIED: the combined revision is running, root is connected, and the installed launcher matches. Home behavior still needs your short TV check.', flush=True)
+    except (Exception, KeyboardInterrupt) as error:
+        message = str(error) if isinstance(error, Stop) else type(error).__name__
+        report['errors'].append(message)
+        print('STOPPED: ' + message, flush=True)
+        if report['installAttemptedThisRun'] or report.get('priorInstallAttemptFound'):
+            print('The recorded install will not be repeated. Rerun to verify after the TV restart.', flush=True)
+    finally:
+        if report_path is not None:
+            try:
+                write_json(report_path, report)
+                print('Report: ' + str(report_path), flush=True)
+                print('On your Mac, retrieve it with:', flush=True)
+                print('rsync -P ' + args.report_host + ':' + str(report_path) + ' ~/Downloads/', flush=True)
+            except OSError:
+                print('Could not save the report. Retain the terminal output.', flush=True)
+        if lock is not None:
+            lock.close()
+        print('=== Vetro Home integration END: ' + ('completed' if success else 'stopped') + ' ===', flush=True)
+    return 0 if success else 1
+
+
+if __name__ == '__main__':
+    sys.exit(main())

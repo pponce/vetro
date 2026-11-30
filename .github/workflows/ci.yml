@@ -25,9 +25,26 @@ jobs:
           sudo "$(command -v dotnet)" dock/settings-tests/bin/Release/net10.0/tvlauncher-dotnet.dll
       - name: Native launcher checks
         run: dotnet run -c Release --project dock/tests
+      - name: Install Ecore test runtime
+        run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends libecore1
+      - name: Ecore child completion tests
+        env:
+          ECORE_NO_SYSTEM_MODULES: "1"
+        run: dotnet run -c Release --project dock/native-tests
       - name: Compile TV launcher from source
         run: dotnet build dock/Launcher.csproj -c Release -p:UseAppHost=false
       - name: Diagnostic parser tests
         run: python3 .github/scripts/test_parse_log.py
+      - name: Installer safety tests
+        run: python3 -m unittest discover -s tools/tests -p 'test_home_integration_installer.py' -v
       - name: Release hygiene and architecture
         run: python3 .github/scripts/audit_release.py
+      - name: Build full unsigned Home integration package
+        run: node tools/build-home-integration.cjs "$RUNNER_TEMP/vetro-home-integration"
+      - name: Upload Home integration package
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: vetro-home-integration-unsigned
+          path: ${{ runner.temp }}/vetro-home-integration/
+          if-no-files-found: error
+          retention-days: 14
