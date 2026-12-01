@@ -92,11 +92,14 @@ function definition(dock, options) {
             }
 
             function action(p) {
+                if (p.action === 'doubleHome') return dock.setDoubleHome(p.value);
                 if (p.action === 'enable') return dock.enable();
                 if (p.action === 'disable') return dock.disable();
+                if (p.action === 'homeShortcut') return dock.setHomeShortcut(p.appId === null ? null : {appId: p.appId, label: p.label});
                 if (p.action === 'refresh') return rebuild();
                 if (p.action === 'fixTizenTube') return dock.setFixTizenTube(p.on);
                 if (p.action === 'noMotion') return dock.setNoMotion(p.on);
+                if (p.action === 'closeHomeOnPress') return dock.setCloseHomeOnPress(p.on);
                 if (p.action === 'closeIdleHome') return dock.setCloseIdleHome(p.on);
                 if (p.action === 'volumePill') return dock.setVolumePill(p.on);
                 if (p.action === 'volumeEdge') return dock.setVolumeEdge(p.edge);

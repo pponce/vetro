@@ -15,7 +15,9 @@ const dock = {
     status: o => Promise.resolve({ enabled, preview: !!(o && o.preview) }),
     enable: () => { log.push('enable'); enabled = true; return Promise.resolve({ enabled }); },
     disable: () => { log.push('disable'); enabled = false; return Promise.resolve({ enabled }); },
+    setHomeShortcut: value => { log.push('shortcut:' + (value ? value.appId : 'default')); return Promise.resolve({homeShortcut:value}); },
     refresh: () => { log.push('refresh'); return Promise.resolve({ ok: true }); },
+    setCloseHomeOnPress: on => { log.push('home-close:' + on); return Promise.resolve({closeHomeOnPress:on}); },
     setNoMotion: on => { log.push('motion:' + on); return Promise.resolve({ noMotion: on }); },
     setFixTizenTube: on => { log.push('fix:' + on); return Promise.resolve({ fix: on }); },
     iconFile: slug => slug === 'known' ? Buffer.from('PNG') : null,
@@ -38,6 +40,10 @@ const post = (body) => { const r = res(); host.dispatch('launcher', { method: 'P
     assert.equal(host.status('launcher').state, 'running');
     assert.deepEqual(host.status('launcher').detail, { enabled: false, installed: true });
 
+    const close = post(JSON.stringify({action:'closeHomeOnPress',on:false})); await nextTick(1);
+    assert.deepEqual(close.body, {closeHomeOnPress:false});
+    assert.ok(log.includes('home-close:false'));
+
     // status, actions, icon: the answers the old routes gave
     const st = get('status'); await nextTick(1);
     assert.deepEqual(st.body, { enabled: false, preview: true });
@@ -46,6 +52,9 @@ const post = (body) => { const r = res(); host.dispatch('launcher', { method: 'P
         post(body); await nextTick(1);
         assert.equal(log[before], entry);
     }
+    let shortcut = post(JSON.stringify({action:'homeShortcut',appId:'GlassHome1.Home',label:'Glass'})); await nextTick(1);
+    assert.deepEqual(shortcut.body.homeShortcut,{appId:'GlassHome1.Home',label:'Glass'});
+    shortcut=post(JSON.stringify({action:'homeShortcut',appId:null}));await nextTick(1);assert.equal(shortcut.body.homeShortcut,null);
     let r = post('{"action":"format"}'); await nextTick(1);
     assert.equal(r.code, 409); assert.deepEqual(r.body, { ok: false, error: 'Invalid dock action' });
     assert.equal(post('null').code, 400);
