@@ -1,13 +1,16 @@
 # Home integration build
 
 This branch combines Home duplicate-delivery handling, supervised close completion,
-configurable Home shortcuts and assignments, and double-press destinations on Vetro
-0.7.3. Source checks compile the TV launcher and publish a full unsigned WGT, a
+configurable Home shortcuts and assignments, double-press destinations, and optional
+direct Home interception on Vetro 0.7.3. Source checks compile the TV launcher and
+remote input helper and publish a full unsigned WGT, a
 manifest with every packaged file's checksum, and the source commit.
 
-The physical Home close guard remains enabled. Close idle Samsung Home controls a
-separate cleanup operation. Testing this build establishes how the combined changes
-behave; it does not establish the cause of a Samsung Home restart.
+Native Home handling retains its close guard. Direct Home interception uses the
+selected Remapper filter to deliver Home directly to the Vetro overlay without
+arming that guard. Close idle Samsung Home controls a separate cleanup operation.
+Direct interception defaults to off and requires a connected, actively filtered
+physical remote. See [Home destinations](../app/docs/HOME-DESTINATIONS.md).
 
 ## Package
 
@@ -15,10 +18,11 @@ From a clean checkout with Node and .NET 10 installed:
 
 ```sh
 dotnet build dock/Launcher.csproj -c Release -p:UseAppHost=false
+dotnet build rooting/remote-input-build/RemoteInput.csproj -c Release -p:UseAppHost=false
 node tools/build-home-integration.cjs
 ```
 
-The builder uses the newly compiled native launcher without changing tracked prebuilt
+The builder uses the newly compiled launcher and remote helper without changing tracked prebuilt
 files. It includes the full root integration and preserves package `vetrotvapp` and
 application `vetrotvapp.app`. The package must be signed for the target TV before
 installation.
@@ -48,11 +52,25 @@ submits the package once, preserving its original identity. It never uninstalls 
 resets settings, creates signing certificates, or restarts the TV automatically.
 
 After installation, follow the terminal prompt to open Vetro and restart the TV.
-Verification checks the running service commit, root connection, and installed native
-launcher checksum. If Vetro requires pairing, enter its TV pairing code only in the
+Verification checks the running service commit, root connection, and installed
+launcher and remote-helper checksums. If Vetro requires pairing, enter its TV pairing code only in the
 terminal. Pairing tokens and certificate contents are not saved in the report.
 
 An attempt record prevents automatic duplicate installations. Rerunning after an
 interrupted or uncertain install only verifies it. Retain the resulting report for
 review if installation or verification stops. Manual Home behavior testing follows
 successful verification.
+
+## Test Home delivery
+
+Enable the Vetro overlay and **Direct Home interception** in Launcher. In Remapper,
+select the physical remote and turn **Remote interception** on; no unrelated
+shortcut is required. Press Home and reload Launcher settings to read the last
+delivery result. A connected filter alone does not confirm direct delivery.
+
+With **Close idle Samsung Home** off, open Samsung Home from the overlay and press
+physical Home repeatedly, reopening Samsung Home between presses. Check for a
+blink, source-screen transition, or slow reload. Then check the configured double
+press, normal remote keys, standby/wake, and recovery after disabling interception.
+Idle cleanup can be tested separately with its own switch on. Leave **Disable
+Samsung Home** off.
