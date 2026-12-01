@@ -1,23 +1,30 @@
-# Home destinations
+# Home options
 
-Choose **Home destination** in Launcher or Remapper. Both editors show the same saved launcher mode:
+Turn on **Vetro launcher** in Vetro UI → Launcher to show or hide the overlay with the remote’s Home button. The launcher uses Samsung’s native Home-key claim. The first physical Home press after startup can still expose Samsung Home before the claim takes effect. Custom launcher mode has its own controls.
 
-- **Samsung Home** turns off Vetro’s overlay or Custom launcher mode and restores Autorun Smart Hub to its saved value.
-- **Toggle Vetro overlay** shows or hides the overlay on Home.
-- **Open a custom launcher** opens an installed custom launcher on Home without showing Vetro’s overlay.
+## Overlay Home tile
 
-Samsung Home remains installed and enabled in every mode. The modes are mutually exclusive. A failed change attempts to restore the previous mode and reports if restoration could not be confirmed.
+**Home shortcut** selects the app and a label of 1–12 characters for the Home tile inside the overlay. Samsung Home is the default. Selecting an unavailable app is refused; if a saved app later becomes unavailable, refreshing the launcher list restores Samsung Home as the tile’s fallback. This changes the tile, not the remote’s Home mapping.
 
-Vetro’s overlay and Custom launcher mode use the native Home-key claim after a physical Home press has been seen. The first press after launcher startup can still expose Samsung Home briefly. The close guard remains active for physical Home presses.
+## Double-press Home
 
-Home is reserved for this shared assignment. New enabled physical shortcuts for code 63 are refused; previously saved Home rules remain visible but inactive and can be retained when other shortcuts are edited. The remote bridge forwards physical Home to the native launcher instead of running a second Home shortcut. Volume, Mute, the number pad, other shortcuts, and listening keep their own input handling.
+**Double-press Home** is an independent switch, off by default. In Vetro overlay mode, the first press immediately shows or hides the overlay. A second distinct press within 350 ms opens either the Home tile’s destination or a separately selected app. Holds, repeats and window echoes do not complete a pair. Other keys and reconnections reset unfinished gestures. Named Home commands remain single-press actions.
 
-Home sent by name through Vetro uses the running launcher's control pipe while its claim is active; otherwise it follows the system key path. Support for other HDMI-CEC and network remotes depends on the events the TV delivers.
+Saving applies the double-press setting to the running launcher and waits for acknowledgement before persisting it. A failed change attempts to restore the previous runtime setting. Custom launcher mode does not use double press.
 
-## Double press
+## Samsung Home closing
 
-With **Toggle Vetro overlay** selected, enable **Double press Home** in Launcher to open the Home shortcut or a separately selected app. The first press immediately shows or hides the overlay. A second press within 350 ms opens the selected destination after the overlay closes.
+**Close Samsung Home on Home press** is independent of double press and defaults to on. Turning it off removes the Home-press close guard while retaining native Home claiming. Saving restarts the overlay.
 
-Double press requires two physical presses, with a release between them, from the same input device. Holding Home, duplicate events, and window echoes do not count as a second press. Other keys, input-device reconnection, or a settings change reset an unfinished pair. Home commands sent by name remain single-press actions.
+**Close idle Samsung Home** separately controls background cleanup after standby and inactivity. Initial overlay enable and the one-time post-boot cleanup are separate operations. Neither close option disables Samsung Home.
 
-Changes apply to the running launcher without restarting it. Saving waits for acknowledgement before storing the setting; a failed save attempts to restore the previous runtime setting and reports any recovery failure. When the overlay is off, settings are saved for its next start. Double press does not change Custom launcher mode or the shared Home destination.
+## Test switches
+
+These two switches default to off and apply independently to the Vetro overlay:
+
+- **Duplicate Home event fix (#113)** shares duplicate suppression between the raw remote input reader and window events while retaining the 1.5-second echo window.
+- **Home close timing fix (#117)** cancels scheduled closes and waits for an already-running Home close command to actually finish before opening a requested Home destination. It has no effect while **Close Samsung Home on Home press** is off.
+
+Each test switch restarts the overlay when saved. Wait for the launcher to report running, allow at least three seconds for earlier close bursts to settle, then reopen Samsung Home before comparing behavior. A failed change attempts to restore the saved preference and previous launcher configuration. The native launcher log records the two selected test modes at startup.
+
+Remapper retains its standard shortcut editor. Leave any separate physical Home shortcut disabled when testing native overlay handling.

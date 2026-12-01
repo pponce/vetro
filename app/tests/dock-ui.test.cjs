@@ -15,10 +15,11 @@ const sandbox = {document: {getElementById: el, querySelectorAll: () => [], quer
         let data = {};
         if (url === '/dock' && !body) data = dock;
         else if (url === '/dock') {
-            if(body.action === 'homeAssignment') dock=Object.assign({},dock,{enabled:body.mode==='vetro',customApp:body.mode==='custom'?body.appId:null,mode:body.mode==='samsung'?'off':body.mode});
             if(body.action === 'doubleHome') dock=Object.assign({},dock,{doubleHome:body.value});
             if(body.action === 'homeShortcut') dock=Object.assign({},dock,{homeShortcut:wrongHomeReply?null:body.appId?{appId:body.appId,label:body.label}:null});
             if (body.action === 'enable') dock = Object.assign({}, dock, {enabled: true, running: true, apps: {count: 11, skipped: [{item: 'd/webapp@gone', reason: 'Not installed'}]}, log: 'elm_run'});
+            if (body.action === 'homeDuplicateFix' || body.action === 'homeCloseCompletionFix') dock = Object.assign({}, dock, {[body.action]: body.on});
+            if (body.action === 'closeHomeOnPress') dock = Object.assign({}, dock, {closeHomeOnPress: body.on});
             if (body.action === 'fixTizenTube') dock = Object.assign({}, dock, {fixTizenTube: body.on});
             if (body.action === 'showHomeSources' || body.action === 'useSourceImages') dock=Object.assign({},dock,{[body.action]:body.on});
             if (body.action === 'disable') dock = Object.assign({}, dock, {enabled: false, running: false, mode: 'off'});   // the service derives mode from the state
@@ -104,6 +105,24 @@ const tick = () => new Promise(r => setImmediate(r));
     await el('dock').onchange({target: off}); await tick(); await tick(); await tick();
     assert.deepEqual(calls.filter(c => c.url === '/dock' && c.body).pop().body, {action: 'disable'});
     assert.match(el('dockBody').innerHTML, /state-chip[^>]*>Off</);
+
+    // The Home-press close preference saves independently and updates the enable confirmation.
+    await el('dock').onchange({target: {dataset: {dockCloseHomeOnPress: ''}, checked: false}});
+    await tick(); await tick(); await tick();
+    assert.deepEqual(calls.filter(c => c.url === '/dock' && c.body).pop().body, {action: 'closeHomeOnPress', on: false});
+    assert.doesNotMatch(el('dockBody').innerHTML, /data-dock-close-home-on-press[^>]* checked/);
+    el('dock').onchange({target: {dataset: {dockSwitch: ''}, checked: true}});
+    assert.doesNotMatch(el('dockBody').innerHTML, /closes Samsung’s Home each time you press it/);
+    el('dock').onclick({target: {closest: () => ({dataset: {dockCancel: ''}})}});
+
+    await el('dock').onchange({target: {dataset: {dockHomeDuplicateFix: ''}, checked: true}});
+    await tick(); await tick(); await tick();
+    assert.deepEqual(calls.filter(c => c.url === '/dock' && c.body).pop().body, {action: 'homeDuplicateFix', on: true});
+    await el('dock').onchange({target: {dataset: {dockHomeCompletionFix: ''}, checked: true}});
+    await tick(); await tick(); await tick();
+    assert.deepEqual(calls.filter(c => c.url === '/dock' && c.body).pop().body, {action: 'homeCloseCompletionFix', on: true});
+    assert.match(el('dockBody').innerHTML, /Inactive while Home-press closing is off/);
+    assert.doesNotMatch(html, /remapHomeDestination|data-home-save|data-dock-direct-home/);
 
     // Fix TizenTube is its own switch: no warning, one request, and it stays after a reload.
     const fix = {dataset: {dockFix: ''}, checked: true};
@@ -226,17 +245,6 @@ const tick = () => new Promise(r => setImmediate(r));
     assert.deepEqual(calls.filter(c => c.url === '/dock' && c.body).slice(sent).map(c => c.body), [{action: 'disable'}, {action: 'enableCustom', appId: 'org.example.launcher'}]);
     assert.equal(sandbox.dockData.mode, 'custom');
     sandbox.inventory = [];
-    await sandbox.setDock('homeAssignment','Save Home destination',{mode:'custom',appId:'GlassHome1.Home'});
-    assert.equal(sandbox.dockData.customApp,'GlassHome1.Home');
-    assert.equal(sandbox.homeAssignmentDraft,null);
-    assert.match(el('remapHomeDestination').innerHTML,/Home destination/);
-    await sandbox.setDock('homeAssignment','Save Home destination',{mode:'samsung'});
-    assert.equal(sandbox.dockData.customApp,null);
-    assert.equal(sandbox.dockData.enabled,false);
-    sandbox.homeReserved=true;
-    sandbox.rules=[{id:'home',enabled:true,trigger:{type:'physical',value:'63'},actions:[{type:'launch',appId:'GlassHome1.Home'}]}];
-    sandbox.showRules();
-    assert.match(el('rules').innerHTML,/inactive: use Home destination/,'legacy Home shortcuts are explicitly inactive');
     sandbox.inventory=[{appId:'GlassHome1.Home',name:'Glass Home',show:true,disabled:false}];
     el('dockHomeApp').value='GlassHome1.Home';el('dockHomeLabel').value='Glass';
     sandbox.rememberDockHome();await sandbox.loadDock();

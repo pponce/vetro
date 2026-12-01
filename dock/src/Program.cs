@@ -87,6 +87,14 @@ namespace Launcher
 
         // Remote-control input (read-only evdev, never grabbed): the Home key toggles the dock.
         private const double HomeDebounceSeconds = 0.35;
+        private static bool _deduplicateHome;
+        private static readonly HomeKeyHandler HomeKeys = new HomeKeyHandler();
+        private static HomeCloseGuard CloseGuard;
+        private static readonly Efl.TaskCb CompletionGuardCb = OnCompletionGuard;
+        private static IntPtr _completionGuardTimer;
+        private static readonly EcoreChildProcess GuardProcess = new EcoreChildProcess();
+        private static double _guardStarted;
+        private static bool _guardKillRequested;
         // The raw press (evdev) opens the dock at once. The system holds Home to tell a short press from a long one
         // and only then delivers XF86Home to the focused window, which is now the dock: on 2025 firmware that echo
         // comes about 0.6 s later, well past the debounce. An XF86Home this soon after the raw press is the same
@@ -993,7 +1001,7 @@ namespace Launcher
                     if (key == "XF86Home")
                     {
                         double now = Efl.ecore_time_get();
-                        if (now - _lastRawHome < HomeEchoSeconds) break;   // the evas copy of a press the input reader already handled
+                        if (_deduplicateHome ? HomeKeys.FromWindow(now, true) == HomeKeyAction.None : now - _lastRawHome < HomeEchoSeconds) break;   // the evas copy of a press the input reader already handled
                         ResetDoubleHome();
                         _lastHome = now;
                         HideDock();
@@ -1783,7 +1791,7 @@ namespace Launcher
                         if (key == "XF86Home")
                         {
                             double now = Efl.ecore_time_get();
-                            if (now - _lastRawHome < HomeEchoSeconds) { Log("home echo ignored " + ((now - _lastRawHome) * 1000).ToString("0") + " ms after the press"); break; }
+                            if (_deduplicateHome ? HomeKeys.FromWindow(now, true) == HomeKeyAction.None : now - _lastRawHome < HomeEchoSeconds) { Log(_deduplicateHome ? "home duplicate ignored" : "home echo ignored " + ((now - _lastRawHome) * 1000).ToString("0") + " ms after the press"); break; }
                             ResetDoubleHome();
                             _lastHome = now;
                             HideDock();
@@ -2250,7 +2258,8 @@ namespace Launcher
             HomeGestureAction gesture = DoubleHome.Feed(node, ev.Value, ev.Time);
             if (gesture == HomeGestureAction.Press) { RawHome(); return; }
             if (gesture != HomeGestureAction.Double) return;
-            _lastRawHome = _lastHome = Efl.ecore_time_get();
+            if (_deduplicateHome) HomeKeys.ConsumeEvdev(Efl.ecore_time_get());
+            else _lastRawHome = _lastHome = Efl.ecore_time_get();
             _rawHomeSeen = true;
             ClosePad(); CancelGuard(); HideDock();
             if (!_dockMapped) Launch(_doubleHome);
@@ -2329,6 +2338,7 @@ namespace Launcher
         /// </summary>
         private static void WindowHome()
         {
+            if (_deduplicateHome) { HomePress(false); return; }
             double now = Efl.ecore_time_get();
             // The echo of a press the reader answered, or the same press the window's evas already answered.
             if (now - _lastRawHome < HomeEchoSeconds || now - _lastHome < HomeDebounceSeconds) return;
@@ -2340,12 +2350,24 @@ namespace Launcher
         /// <summary>One Home press. raw: read from the input device, so the window's copy that follows is its echo.</summary>
         private static void HomePress(bool raw)
         {
-            ClosePad();
-            double now = Efl.ecore_time_get();
-            // The focused dock also gets XF86Home through evas and hides itself: count it once.
-            if (now - _lastHome < HomeDebounceSeconds) return;
-            _lastHome = now;
-            if (raw) { _lastRawHome = now; _rawHomeSeen = true; }
+            if (_deduplicateHome)
+            {
+                double now = Efl.ecore_time_get();
+                if (raw) _rawHomeSeen = true;
+                HomeKeyAction action = raw ? HomeKeys.FromEvdev(now, DockActive) : HomeKeys.FromWindow(now, DockActive, _homeClaimed);
+                if (action == HomeKeyAction.None) return;
+                ClosePad();
+                if (!raw) { ResetDoubleHome(); Log("home: claimed press from the window"); }
+            }
+            else
+            {
+                ClosePad();
+                double now = Efl.ecore_time_get();
+                // The focused dock also gets XF86Home through evas and hides itself: count it once.
+                if (now - _lastHome < HomeDebounceSeconds) return;
+                _lastHome = now;
+                if (raw) { _lastRawHome = now; _rawHomeSeen = true; }
+            }
             _perfWhy = "home";
             if (_homeLaunch != null)
             {
@@ -2457,7 +2479,7 @@ namespace Launcher
             return 1;   // ECORE_CALLBACK_PASS_ON
         }
 
-        private static void ArmGuard()
+        private static void ArmLegacyGuard()
         {
             if (_guardApps == null) return;
             try
@@ -2497,7 +2519,7 @@ namespace Launcher
         }
 
         /// <summary>Retires every kill that is still waiting: the guarded app was asked for on purpose.</summary>
-        private static void CancelGuard()
+        private static void CancelLegacyGuard()
         {
             if (_guardApps == null) return;
             try { NewGuardGeneration(); Log("guard: cancelled, " + string.Join(",", _guardApps) + " was asked for"); }
@@ -2509,6 +2531,91 @@ namespace Launcher
             _guardGen++;
             File.WriteAllText(_guardFile, _guardGen.ToString(System.Globalization.CultureInfo.InvariantCulture));
         }
+
+        private static void ArmGuard()
+        {
+            if (CloseGuard != null) ArmCompletionGuard(); else ArmLegacyGuard();
+        }
+        private static void CancelGuard()
+        {
+            if (CloseGuard != null) CancelCompletionGuard(); else CancelLegacyGuard();
+        }
+
+        private static void ArmCompletionGuard()
+        {
+            if (CloseGuard == null) return;
+            CloseGuard.Arm(Efl.ecore_time_get());
+            ScheduleCompletionGuard();
+        }
+
+        private static void CancelCompletionGuard()
+        {
+            if (CloseGuard == null) return;
+            CloseGuard.Release(null);
+            ScheduleCompletionGuard();
+        }
+
+        private static void ScheduleCompletionGuard()
+        {
+            if (_completionGuardTimer != IntPtr.Zero) { Efl.ecore_timer_del(_completionGuardTimer); _completionGuardTimer = IntPtr.Zero; }
+            double? delay = CloseGuard.NextDelay(Efl.ecore_time_get());
+            if (delay.HasValue) _completionGuardTimer = Efl.ecore_timer_add(delay.Value, CompletionGuardCb, IntPtr.Zero);
+        }
+
+        private static byte OnCompletionGuard(IntPtr data)
+        {
+            _completionGuardTimer = IntPtr.Zero;
+            try
+            {
+                if (GuardProcess.IsRunning)
+                {
+                    if (!_guardKillRequested && Efl.ecore_time_get() - _guardStarted >= 5)
+                    {
+                        Log("guard: close timed out; stopping pid=" + GuardProcess.Pid);
+                        _guardKillRequested = true;
+                        GuardProcess.Kill();
+                    }
+                    ScheduleCompletionGuard();
+                    return 0;
+                }
+                ChildExit result;
+                if (GuardProcess.TryTakeExit(out result))
+                {
+                    Log("guard: close finished pid=" + result.Pid + " rc=" + result.Code + " signal=" + result.Signal);
+                    CloseGuard.CloseFinished();
+                }
+                if (CloseGuard.TryBeginClose(Efl.ecore_time_get()))
+                {
+                    try
+                    {
+                        // Ecore already owns child-exit delivery. A managed Process
+                        // can miss that delivery and remain HasExited=false forever.
+                        // exec keeps the tracked child identical to the close command.
+                        GuardProcess.Start("exec /usr/bin/app_launcher -k " + _guardApps[CloseGuard.TargetIndex] + " >/dev/null 2>&1");
+                        _guardStarted = Efl.ecore_time_get();
+                        _guardKillRequested = false;
+                        Log("guard: close started pid=" + GuardProcess.Pid);
+                    }
+                    catch
+                    {
+                        if (!GuardProcess.IsRunning) CloseGuard.CloseFinished();
+                        throw;
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                // If command supervision fails, stop the burst and drop any queued launch.
+                // Never dispatch it while a close command's completion is unknown.
+                CloseGuard.Release(null);
+                if (!GuardProcess.IsRunning) CloseGuard.CloseFinished();
+                Log("guard: " + ex.Message);
+            }
+            ScheduleCompletionGuard();
+            return 0;
+        }
+
+
 
         // ------------------------------------------------------------------ launching
 
@@ -2555,7 +2662,7 @@ namespace Launcher
                 if (e.Panel == "inputs") OpenInputs(); else if (e.Panel == "allapps") OpenAllApps(); else Log("unknown panel " + e.Panel);
                 return;
             }
-            if (HomeGuard.ShouldCancel(_guardApps, e.AppId) || HomeGuard.ShouldCancel(_guardApps, e.FallbackAppId)) CancelGuard();
+            if (CloseGuard != null || HomeGuard.ShouldCancel(_guardApps, e.AppId) || HomeGuard.ShouldCancel(_guardApps, e.FallbackAppId)) CancelGuard();
             HideDock();
             _pendingLaunch = e; _pendingDoubleHome = false;
         }
@@ -2637,6 +2744,17 @@ namespace Launcher
 
         private static void LaunchApp(AppEntry e)
         {
+            if (CloseGuard != null && (HomeGuard.ShouldCancel(_guardApps, e.AppId) || HomeGuard.ShouldCancel(_guardApps, e.FallbackAppId)))
+            {
+                CloseGuard.Release(() => LaunchAppNow(e));
+                ScheduleCompletionGuard();
+                return;
+            }
+            LaunchAppNow(e);
+        }
+
+        private static void LaunchAppNow(AppEntry e)
+        {
             try
             {
                 if (e.ViaShard)
@@ -2656,7 +2774,7 @@ namespace Launcher
                     Log("launch " + e.AppId + " after closing " + e.KillFirst + " rc=" + rc);
                     return;
                 }
-                if (HomeGuard.ShouldCancel(_guardApps, e.AppId) || HomeGuard.ShouldCancel(_guardApps, e.FallbackAppId)) CancelGuard();
+                if (CloseGuard == null && (HomeGuard.ShouldCancel(_guardApps, e.AppId) || HomeGuard.ShouldCancel(_guardApps, e.FallbackAppId))) CancelGuard();
                 if (e.SystemApp || e.AppId == "com.samsung.tv.csfs")
                 {
                     // Samsung's Home ignores a plain app-control request from here (logged as launched, never shown);
@@ -2842,11 +2960,15 @@ namespace Launcher
                 Efl.evas_object_resize(_win, layout.WinW, layout.WinH);
                 Log("window " + layout.WinW + "x" + layout.WinH + " at " + layout.WinX + "," + layout.WinY + " notification-level=" + level);
 
+                _deduplicateHome = Flag(args, "--deduplicate-home");
+                bool waitHomeClose = Flag(args, "--wait-home-close");
+                Log("home options: duplicate fix=" + _deduplicateHome + " close completion=" + waitHomeClose);
                 string guard = Arg(args, "--kill-on-home");
                 if (guard != null)
                 {
                     _guardApps = HomeGuard.Parse(guard);
-                    if (_guardApps != null) { _guardFile = Path.Combine(_dir, "tvlauncher.guard"); Log("guard: " + guard + " is closed after each Home press (until it is asked for): " + HomeGuard.Command(_guardApps, _guardFile, 0)); }
+                    if (_guardApps != null && waitHomeClose) { CloseGuard = new HomeCloseGuard(_guardApps.Length); Log("guard: tracking close completion for " + guard); }
+                    else if (_guardApps != null) { _guardFile = Path.Combine(_dir, "tvlauncher.guard"); Log("guard: " + guard + " is closed after each Home press (until it is asked for): " + HomeGuard.Command(_guardApps, _guardFile, 0)); }
                     else Log("guard: bad app id ignored");
                 }
                 string homeLaunch = Arg(args, "--home-launch");
