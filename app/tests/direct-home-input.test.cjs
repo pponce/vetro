@@ -1,0 +1,42 @@
+'use strict';
+const assert=require('assert').strict,fs=require('fs'),os=require('os'),path=require('path');
+const {Dock}=require('../service/dock.js');
+const h=require('./service-harness.cjs')(path.resolve(__dirname,'..'));
+(async()=>{
+ const dir=fs.mkdtempSync(path.join(os.tmpdir(),'direct-home-'));
+ try{
+  const stateFile=path.join(dir,'dock.json');
+  const dock=new Dock({stateFile,execute:()=>Promise.reject(Error('unexpected TV command'))});
+  dock.status=()=>Promise.resolve(dock.readState());
+  assert.equal(dock.readState().directHome,false,'default uses native claiming');
+  fs.writeFileSync(stateFile,JSON.stringify({enabled:true,closeIdleHome:false}));
+  const saved=await dock.setDirectHome(true);
+  assert.equal(saved.directHome,true);assert.equal(saved.closeIdleHome,false,'enabling compatibility preserves idle cleanup');
+  await dock.setCloseIdleHome(true);await dock.setDirectHome(false);
+  assert.equal(dock.readState().closeIdleHome,true,'disabling compatibility preserves the opposite cleanup preference');
+  await assert.rejects(dock.setDirectHome('true'),/Invalid/);
+  const c=h.context;let state={enabled:true,directHome:true,volumePill:false,numberPad:false};
+  c.dock.readState=()=>state;
+  let events=[],policy={connected:false,mode:'off'},starts=[];
+  c.physical.status=()=>({policy,events});
+  c.physical.inventory=()=>Promise.resolve([{name:'Smart Control',node:'/dev/input/event4',selectable:true}]);
+  c.physical.start=(...args)=>{starts.push(args);return Promise.resolve({policy:{connected:true,mode:'filter'}})};
+  c.remapStore.rules=[];c.remapStore.input={enabled:true,device:'Smart Control',node:'/dev/input/event4'};
+  c.platform.status=()=>({agent:{connected:true}});c.serviceOwner=true;
+  assert.equal(c.directHomeStatus().filterConnected,false,'saved option does not imply active routing');
+  c.restoreInput();await new Promise(setImmediate);await new Promise(setImmediate);
+  assert.equal(starts.length,1,'saved Home-only filter is restored');assert.equal(starts[0][4],true);
+  assert.deepEqual(Array.from(starts[0][2]),[],'no unconditional Home block token');
+  policy={connected:true,mode:'filter'};
+  assert.equal(c.directHomeStatus().filterConnected,true);
+  assert.equal(c.directHomeStatus().lastHomeDelivery,null,'connected alone does not claim delivery');
+  events=[{code:63,value:1,decision:'direct-home'}];assert.equal(c.directHomeStatus().lastHomeDelivery,'direct-home');
+  events=[{code:63,value:1,decision:'native'}];assert.match(c.directHomeStatus().message,/unavailable/);
+  c.inputPaused=true;assert.equal(c.directHomeStatus().filterConnected,false,'listening suspends direct routing');c.inputPaused=false;
+  policy={connected:false,mode:'off'};assert.equal(c.directHomeStatus().lastHomeDelivery,null,'disconnect clears active delivery status');
+  state={enabled:true,directHome:false};c.restoreInput();await new Promise(setImmediate);assert.equal(starts.length,1);
+  state={enabled:false,directHome:true};assert.equal(c.directHomeEnabled(),false,'Samsung destination stays native');
+  state={enabled:true,directHome:true,customApp:'org.example.Home'};assert.equal(c.directHomeEnabled(),false,'custom launcher is outside compatibility scope');
+  console.log('PASS direct Home: opt-in persistence, independent idle cleanup, Home-only restore, status and native/custom fallback');
+ }finally{h.lifecycle.onStop();fs.rmSync(dir,{recursive:true,force:true})}
+})().catch(e=>{console.error(e);process.exitCode=1});

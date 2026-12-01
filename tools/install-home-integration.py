@@ -29,7 +29,7 @@ import zipfile
 
 REPO = 'pponce/vetro'
 API = 'https://api.github.com/repos/' + REPO
-BRANCH = 'integration/home-prs-0.7.3'
+BRANCH = 'integration/direct-home-fallback-0.7.3'
 BASELINE = '58970ce1f88a4bc87a4544f7386f692c66c7e2d2'
 CLI_VERSION = '3.2.0-beta+48a04324a1981b0712690729b2f3d58755db8395'
 ARTIFACT = 'vetro-home-integration-unsigned'
@@ -106,7 +106,8 @@ def verify_ci(revision, ci_run):
     require(len(check) == 1, 'The integration check job is not successful.')
     passed = {s.get('name') for s in check[0].get('steps', []) if s.get('conclusion') == 'success'}
     require({'Ecore child completion tests', 'Native launcher checks', 'Compile TV launcher from source',
-             'Installer safety tests', 'Build full unsigned Home integration package'}.issubset(passed), 'Required integration build checks are missing.')
+             'Installer safety tests', 'Direct Home input and FIFO tests', 'Compile remote input helper',
+             'Build full unsigned Home integration package'}.issubset(passed), 'Required integration build checks are missing.')
 
 
 def vetro_json(tv, path, body=None, timeout=20):
@@ -205,6 +206,8 @@ def verify_package(folder, revision):
     require(isinstance(hashes, dict) and len(hashes) > 10, 'Package file manifest is invalid.')
     require(isinstance(manifest.get('nativeSha256'), str) and re.fullmatch(r'[a-f0-9]{64}', manifest['nativeSha256']),
             'Native payload identity is invalid.')
+    require(manifest.get('directHome') is True and isinstance(manifest.get('remoteInputSha256'), str)
+            and re.fullmatch(r'[a-f0-9]{64}', manifest['remoteInputSha256']), 'Direct Home helper identity is invalid.')
     with zipfile.ZipFile(package) as archive:
         names = archive.namelist()
         require(len(set(names)) == len(names) and set(names) == set(hashes), 'Package entries do not match the manifest.')
@@ -217,6 +220,7 @@ def verify_package(folder, revision):
         require(len(apps) == 1 and apps[0].get('id') == 'vetrotvapp.app'
                 and apps[0].get('package') == 'vetrotvapp', 'Unexpected Vetro package identity.')
         require(hashes.get('native/dock/tvlauncher-dotnet.dll') == manifest.get('nativeSha256'), 'Native payload checksum mismatch.')
+        require(hashes.get('payload/SamsungTvRemoteInputAgent.dll') == manifest['remoteInputSha256'], 'Remote helper checksum mismatch.')
         for name in ['service/home-double-press.js', 'service/root-agent.js', 'payload/SamsungTvRootAgent.dll']:
             require(name in hashes, 'Full root integration is missing.')
         code = archive.read('service/build-info.js').decode()
@@ -226,7 +230,9 @@ def verify_package(folder, revision):
         require(info.get('version') == '0.7.3' and info.get('sourceRevision') == revision and info.get('sourceDirty') is False
                 and info.get('homeIntegration', {}).get('prs') == PR_NUMBERS
                 and info.get('homeIntegration', {}).get('baseline') == BASELINE
-                and info.get('homeIntegration', {}).get('nativeSha256') == manifest['nativeSha256'],
+                and info.get('homeIntegration', {}).get('nativeSha256') == manifest['nativeSha256']
+                and info.get('homeIntegration', {}).get('directHome') is True
+                and info.get('homeIntegration', {}).get('remoteInputSha256') == manifest['remoteInputSha256'],
                 'Package build identity is not verified.')
     return package, manifest
 
@@ -328,6 +334,7 @@ def prepare_package(project, folder, revision, ci_run, report):
     result = run([dotnet, 'build', 'dock/Launcher.csproj', '-c', 'Release', '-p:UseAppHost=false'], cwd=source, env=env, timeout=600)
     (folder / 'native-build.log').write_text(result.stdout + result.stderr)
     require(result.returncode == 0, 'Native compilation failed; see native-build.log in this build folder.')
+    checked([dotnet, 'build', 'rooting/remote-input-build/RemoteInput.csproj', '-c', 'Release', '-p:UseAppHost=false'], cwd=source, env=env, timeout=600)
     checked(['node', 'tools/build-home-integration.cjs', local], cwd=source, env=env, timeout=120)
     package, manifest = verify_package(local, revision)
     report['packageOrigin'] = 'local-source-build'
@@ -356,6 +363,8 @@ def wait_for_enter(message, seconds=600):
 
 
 def verify_running(tv, revision, native_sha, report):
+    remote_sha = report.get('remoteInputSha256')
+    require(isinstance(remote_sha, str) and re.fullmatch(r'[a-f0-9]{64}', remote_sha), 'Expected remote helper checksum is missing.')
     deadline = time.monotonic() + 300
     while time.monotonic() < deadline:
         try:
@@ -369,7 +378,9 @@ def verify_running(tv, revision, native_sha, report):
         report['runningRevision'] = info.get('sourceRevision')
         report['rootConnected'] = (status.get('agent') or {}).get('connected') is True
         if info.get('sourceRevision') == revision and report['rootConnected']:
-            require(info.get('sourceDirty') is False and info.get('homeIntegration', {}).get('nativeSha256') == native_sha,
+            require(info.get('sourceDirty') is False and info.get('homeIntegration', {}).get('nativeSha256') == native_sha
+                    and info.get('homeIntegration', {}).get('directHome') is True
+                    and info.get('homeIntegration', {}).get('remoteInputSha256') == remote_sha,
                     'Running package metadata does not match the prepared integration.')
             command = 'for p in /opt/usr/home/owner/apps_rw/vetrotvapp/res/wgt/native/dock/tvlauncher-dotnet.dll /opt/usr/apps/vetrotvapp/res/wgt/native/dock/tvlauncher-dotnet.dll; do if [ -f "$p" ]; then sha256sum "$p"; fi; done'
             result = vetro_json(tv, '/exec', {'cmd': command}, timeout=30)
@@ -377,6 +388,12 @@ def verify_running(tv, revision, native_sha, report):
             hashes = re.findall(r'(?m)^([a-f0-9]{64})\s+/', text)
             require(result.get('ok') is True and result.get('exit_code') == 0 and not result.get('timed_out')
                     and bool(hashes) and set(hashes) == {native_sha}, 'Service revision matches, but the installed launcher file hash was not confirmed.')
+            command = 'for p in /opt/usr/home/owner/apps_rw/vetrotvapp/res/wgt/payload/SamsungTvRemoteInputAgent.dll /opt/usr/apps/vetrotvapp/res/wgt/payload/SamsungTvRemoteInputAgent.dll; do if [ -f "$p" ]; then sha256sum "$p"; fi; done'
+            helper = vetro_json(tv, '/exec', {'cmd': command}, timeout=30)
+            hashes = re.findall(r'(?m)^([a-f0-9]{64})\s+/', helper.get('output') or helper.get('stdout') or '')
+            require(helper.get('ok') is True and helper.get('exit_code') == 0 and not helper.get('timed_out')
+                    and bool(hashes) and set(hashes) == {remote_sha}, 'The installed remote helper checksum was not confirmed.')
+            report['installedRemoteInputHashVerified'] = True
             report['runningServiceVerified'] = True
             report['installedNativeHashVerified'] = True
             return
@@ -424,6 +441,7 @@ def main():
         if mode == 'verify':
             saved = json.loads(attempt.read_text())
             native_sha = saved['nativeSha256']
+            report['remoteInputSha256'] = saved['remoteInputSha256']
             require(isinstance(native_sha, str) and re.fullmatch(r'[a-f0-9]{64}', native_sha), 'Invalid recorded launcher identity.')
             report['nativeSha256'] = native_sha
             report['packageSha256'] = saved.get('packageSha256')
@@ -436,9 +454,10 @@ def main():
             verify_ci(args.revision, args.ci_run)
             package, manifest = prepare_package(project, folder, args.revision, args.ci_run, report)
             native_sha = manifest['nativeSha256']
+            report['remoteInputSha256'] = manifest['remoteInputSha256']
             report['packageSha256'] = manifest['packageSha256']
             report['nativeSha256'] = native_sha
-            print('Package and fresh native launcher verified. Checking the TV installation connection...', flush=True)
+            print('Package, fresh launcher and fresh remote helper verified. Checking the TV installation connection...', flush=True)
             locator = project / 'vetro-install/bin/apps2samsung-beta.path'
             require(locator.is_file(), 'The saved Apps2Samsung CLI locator was not found.')
             cli = Path(locator.read_text().strip()).expanduser().resolve()
@@ -458,7 +477,7 @@ def main():
                 return 0
             installation_transport(args.tv, report)
             require(certificate_files(profile) == certificate_before, 'Signing profile changed during preparation.')
-            write_json(attempt, {'revision': args.revision, 'nativeSha256': native_sha,
+            write_json(attempt, {'revision': args.revision, 'nativeSha256': native_sha, 'remoteInputSha256': report['remoteInputSha256'],
                                 'target': hashlib.sha256(args.tv.encode()).hexdigest(),
                                 'packageSha256': manifest['packageSha256'], 'startedAt': stamp})
             report['installAttemptedThisRun'] = True
@@ -481,7 +500,7 @@ def main():
         print('Verifying the running revision, connected root and installed launcher hash...', flush=True)
         verify_running(args.tv, args.revision, native_sha, report)
         success = True
-        print('VERIFIED: the combined revision is running, root is connected, and the installed launcher matches. Home behavior still needs your short TV check.', flush=True)
+        print('VERIFIED: the combined revision is running, root is connected, and the installed launcher and remote helper match. Home behavior still needs your short TV check.', flush=True)
     except (Exception, KeyboardInterrupt) as error:
         message = str(error) if isinstance(error, Stop) else type(error).__name__
         report['errors'].append(message)

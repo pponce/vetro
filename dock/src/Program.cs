@@ -28,6 +28,11 @@ namespace Launcher
         private static readonly Efl.TaskCb AnimCb = OnFrame;
         private static readonly Efl.TaskCb IdleCb = OnIdle;
         private static readonly Efl.FdCb FifoCb = OnFifo;
+        private static readonly Efl.FdCb HomeFifoCb = OnHomeFifo;
+        private static readonly DirectHomeInput HomeFrames = new DirectHomeInput();
+        private static int _homeFifoFd = -1, _directSession, _directEpoch;
+        private static IntPtr _homeFifoHandler;
+        private static string _homeFifoPath;
         private static readonly Efl.FdCb InputCb = OnInput;
 
         private static string _dir, _logPath, _pidPath, _fifoPath;
@@ -284,6 +289,7 @@ namespace Launcher
                 {
                     File.Delete(_pidPath);
                     Libc.unlink(_fifoPath);
+                    if (_homeFifoPath != null) Libc.unlink(_homeFifoPath);
                     if (_claimPath != null) Libc.unlink(_claimPath);
                 }
                 if (_dockMapped) OverlayFlag.Mark(OverlayFlag.DockPath, false, null);
@@ -293,6 +299,20 @@ namespace Launcher
         }
 
         private static readonly byte[] SmackStar = { (byte)'*' };
+
+        private static void SetupHomeFifo()
+        {
+            Libc.unlink(_homeFifoPath);
+            if (_homeLaunch != null) return; // Compatibility mode applies to the Vetro overlay only.
+            // The launcher and remote helper run as root. This pipe is not a public control endpoint.
+            if (Libc.mkfifo(_homeFifoPath, 384u) != 0 || Libc.chmod(_homeFifoPath, 384u) != 0)
+            { Log("direct Home pipe unavailable; using ordinary Home handling"); return; }
+            _homeFifoFd = Libc.open(_homeFifoPath, Libc.O_RDWR | Libc.O_NONBLOCK);
+            if (_homeFifoFd < 0) { Libc.unlink(_homeFifoPath); return; }
+            _homeFifoHandler = Efl.ecore_main_fd_handler_add(_homeFifoFd, Efl.EcoreFdRead, HomeFifoCb, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
+            if (_homeFifoHandler == IntPtr.Zero)
+            { Libc.close(_homeFifoFd); _homeFifoFd = -1; Libc.unlink(_homeFifoPath); }
+        }
 
         private static void SetupFifo()
         {
@@ -2208,6 +2228,52 @@ namespace Launcher
             return 1;
         }
 
+        private static byte OnHomeFifo(IntPtr data, IntPtr handler)
+        {
+            try
+            {
+                for (int round = 0; round < 8; round++)
+                {
+                    long n = (long)Libc.read(_homeFifoFd, ReadBuf, (UIntPtr)ReadBuf.Length);
+                    if (n <= 0) break;
+                    foreach (DirectHomeEvent e in HomeFrames.Feed(ReadBuf, (int)n))
+                    {
+                        if (e.Reset) { ResetDoubleHome(); continue; }
+                        if (_directSession != e.Session || _directEpoch != e.Epoch)
+                        { ResetDoubleHome(); _directSession = e.Session; _directEpoch = e.Epoch; }
+                        DirectHome(e);
+                    }
+                }
+            }
+            catch (Exception ex) { Log("direct Home: " + ex.Message); }
+            return 1;
+        }
+
+        private static void DirectHome(DirectHomeEvent e)
+        {
+            if (_homeLaunch != null) return;
+            HomeGestureAction gesture = _doubleHome == null
+                ? (e.Value == 1 ? HomeGestureAction.Press : HomeGestureAction.None)
+                : DoubleHome.Feed(-1, e.Value, e.Time);
+            if (gesture == HomeGestureAction.None) return;
+            // These events were consumed before uinput: do not claim Home or close Samsung Home.
+            // Record them in the shared echo filter so a window echo cannot toggle the overlay again.
+            HomeKeys.ConsumeEvdev(Efl.ecore_time_get());
+            ClosePad(); CancelGuard();
+            if (gesture == HomeGestureAction.Double && _doubleHome != null)
+            {
+                HideDock();
+                if (!_dockMapped) Launch(_doubleHome);
+                else { _pendingLaunch = _doubleHome; _pendingDoubleHome = true; }
+                Log("direct Home double session=" + e.Session + " epoch=" + e.Epoch);
+                return;
+            }
+            _perfWhy = "direct-home";
+            if (DockActive) HideDock(); else { ProbeBegin("direct Home"); ShowDock(); }
+            ProbeHandlerDone();
+            Log("direct Home press session=" + e.Session + " epoch=" + e.Epoch);
+        }
+
         private static void ResetDoubleHome()
         {
             DoubleHome.Reset();
@@ -2776,6 +2842,7 @@ namespace Launcher
             _logPath = Path.Combine(_dir, "tvlauncher.log");
             _pidPath = Path.Combine(_dir, "tvlauncher.pid");
             _fifoPath = Path.Combine(_dir, "tvlauncher.fifo");
+            _homeFifoPath = Path.Combine(_dir, "tvlauncher-home.fifo");
             _claimPath = Path.Combine(_dir, "tvlauncher.homeclaim");
             TrimLog();
 
@@ -2924,6 +2991,7 @@ namespace Launcher
                 Efl.evas_object_event_callback_add(_win, Efl.EvasCallbackKeyDown, KeyCb, IntPtr.Zero);
                 Efl.evas_object_event_callback_add(_win, Efl.EvasCallbackKeyUp, KeyUpCb, IntPtr.Zero);
                 SetupFifo();
+                SetupHomeFifo();
 
                 string fpsArg = Arg(args, "--vblank-fps");
                 int fps;

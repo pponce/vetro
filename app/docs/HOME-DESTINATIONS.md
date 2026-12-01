@@ -8,7 +8,19 @@ Choose **Home destination** in Launcher or Remapper. Both editors show the same 
 
 Samsung Home remains installed and enabled in every mode. The modes are mutually exclusive. A failed change attempts to restore the previous mode and reports if restoration could not be confirmed.
 
-Vetro’s overlay and Custom launcher mode use the native Home-key claim after a physical Home press has been seen. The first press after launcher startup can still expose Samsung Home briefly. The close guard remains active for physical Home presses.
+Vetro’s overlay and Custom launcher mode use the native Home-key claim after a physical Home press has been seen. The first press after launcher startup can still expose Samsung Home briefly. The close guard remains active on that path.
+
+## Direct Home interception
+
+For the Vetro overlay, **Direct Home interception** offers an optional compatibility path. Enable it in Launcher, then select your physical remote and enable interception in Remapper. The setting defaults to off and does not select or grab a remote by itself. The status reports whether the remote is connected and how the last Home press was delivered.
+
+The existing remote filter consumes Home only when it can write the event to the launcher's private input pipe. It retains the event timestamps and helper session for single and double presses. If the pipe is unavailable at the start of a press, that press passes through ordinary Home handling. Press/release decisions stay together when settings or availability change. Listening and disconnected remotes leave direct delivery inactive.
+
+A directly delivered Home press opens or closes Vetro without starting the Samsung Home close guard. **Close idle Samsung Home** independently controls background cleanup: turn it off to retain Samsung Home, or leave it on to close Samsung Home when idle. Explicitly opening Samsung Home remains supported. This does not disable Samsung Home or prevent Samsung from starting its own services during boot or wake.
+
+Custom launcher mode uses native handling. Selecting Samsung Home as the Home destination also restores native handling. Turning off Direct Home interception restores the default input path without changing the idle-cleanup preference.
+
+Direct delivery is adapted from [tomcraft's Home interception work](https://github.com/andrearicci93/vetro/pull/30), with timestamped gesture delivery by pponce.
 
 Home is reserved for this shared assignment. New enabled physical shortcuts for code 63 are refused; previously saved Home rules remain visible but inactive and can be retained when other shortcuts are edited. The remote bridge forwards physical Home to the native launcher instead of running a second Home shortcut. Volume, Mute, the number pad, other shortcuts, and listening keep their own input handling.
 

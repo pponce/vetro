@@ -19,6 +19,10 @@ jobs:
       - uses: actions/setup-dotnet@d4c94342e560b34958eacfc5d055d21461ed1c5d # v5.0.0
         with:
           dotnet-version: 10.0.x
+      - name: Direct Home input and FIFO tests
+        run: dotnet run -c Release --project rooting/tests/direct-home
+      - name: Compile remote input helper
+        run: dotnet build rooting/remote-input-build/RemoteInput.csproj -c Release -p:UseAppHost=false
       - name: Root launcher settings IPC tests
         run: |
           dotnet build -c Release dock/settings-tests/Launcher.SettingsTests.csproj

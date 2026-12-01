@@ -15,6 +15,7 @@ m = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(m)
 REV = 'a' * 40
 NATIVE = hashlib.sha256(b'compiled launcher').hexdigest()
+REMOTE = hashlib.sha256(b'compiled remote helper').hexdigest()
 
 
 class InstallerTests(unittest.TestCase):
@@ -26,12 +27,12 @@ class InstallerTests(unittest.TestCase):
 
     def package(self, change_files=None, change_manifest=None):
         info = {'version': '0.7.3', 'sourceRevision': REV, 'sourceDirty': False,
-                'homeIntegration': {'nativeSha256': NATIVE, 'baseline': m.BASELINE, 'prs': m.PR_NUMBERS}}
+                'homeIntegration': {'directHome': True, 'remoteInputSha256': REMOTE, 'nativeSha256': NATIVE, 'baseline': m.BASELINE, 'prs': m.PR_NUMBERS}}
         files = {'config.xml': b'<widget xmlns:tizen="http://tizen.org/ns/widgets"><tizen:application id="vetrotvapp.app" package="vetrotvapp"/></widget>',
                  'service/build-info.js': ("'use strict';\nmodule.exports = " + json.dumps(info) + ';\n').encode(),
                  'native/dock/tvlauncher-dotnet.dll': b'compiled launcher',
                  'service/home-double-press.js': b'fixture', 'service/root-agent.js': b'fixture',
-                 'payload/SamsungTvRootAgent.dll': b'fixture'}
+                 'payload/SamsungTvRemoteInputAgent.dll': b'compiled remote helper', 'payload/SamsungTvRootAgent.dll': b'fixture'}
         files.update({'resource/' + str(i): b'fixture' for i in range(6)})
         if change_files:
             change_files(files)
@@ -42,7 +43,7 @@ class InstallerTests(unittest.TestCase):
         manifest = {'format': 'vetro-home-integration-v1', 'version': '0.7.3',
                     'sourceRevision': REV, 'sourceDirty': False, 'baseline': m.BASELINE,
                     'prs': m.PR_NUMBERS, 'packageName': m.PACKAGE, 'packageSha256': m.file_hash(package),
-                    'nativeSha256': NATIVE, 'files': {n: hashlib.sha256(b).hexdigest() for n, b in files.items()}}
+                    'directHome': True, 'remoteInputSha256': REMOTE, 'nativeSha256': NATIVE, 'files': {n: hashlib.sha256(b).hexdigest() for n, b in files.items()}}
         if change_manifest:
             change_manifest(manifest)
         (self.root / 'manifest.json').write_text(json.dumps(manifest))
@@ -65,6 +66,7 @@ class InstallerTests(unittest.TestCase):
         changes = [lambda f: f.__setitem__('config.xml', b'<widget/>'),
                    lambda f: f.__setitem__('native/dock/tvlauncher-dotnet.dll', b'stale launcher'),
                    lambda f: f.pop('payload/SamsungTvRootAgent.dll'),
+                   lambda f: f.__setitem__('payload/SamsungTvRemoteInputAgent.dll', b'stale remote helper'),
                    lambda f: f.__setitem__('../outside', b'unsafe'),
                    lambda f: f.__setitem__('service/build-info.js', b"'use strict'; module.exports = {};\n")]
         for change in changes:
@@ -86,7 +88,7 @@ class InstallerTests(unittest.TestCase):
     def test_ci_checks_exact_revision_and_required_steps(self):
         run = {'head_sha': REV, 'status': 'completed', 'conclusion': 'success'}
         names = ['Ecore child completion tests', 'Native launcher checks', 'Compile TV launcher from source',
-                 'Installer safety tests', 'Build full unsigned Home integration package']
+                 'Installer safety tests', 'Direct Home input and FIFO tests', 'Compile remote input helper', 'Build full unsigned Home integration package']
         job = {'name': 'check', 'conclusion': 'success', 'steps': [{'name': n, 'conclusion': 'success'} for n in names]}
         with patch.object(m, 'request_json', side_effect=[run, {'jobs': [job]}]):
             m.verify_ci(REV, 123)
@@ -107,7 +109,7 @@ class InstallerTests(unittest.TestCase):
     def test_rerun_main_verifies_without_preparation_or_install(self):
         folder = self.root / 'vetro-install' / ('home-integration-073-' + REV[:12])
         folder.mkdir(parents=True)
-        m.write_json(folder / 'install-attempt.json', {'revision': REV, 'nativeSha256': NATIVE,
+        m.write_json(folder / 'install-attempt.json', {'revision': REV, 'nativeSha256': NATIVE, 'remoteInputSha256': REMOTE,
                      'target': hashlib.sha256(b'192.0.2.10').hexdigest()})
         args = ['installer', '--project-root', str(self.root), '--tv', '192.0.2.10', '--local-ip', '192.0.2.2',
                 '--revision', REV, '--ci-run', '123', '--report-host', 'tester@192.0.2.2']
@@ -200,14 +202,19 @@ class InstallerTests(unittest.TestCase):
 
     def test_verify_requires_running_revision_root_and_installed_hash(self):
         status = {'app': {'sourceRevision': REV, 'sourceDirty': False,
-                         'homeIntegration': {'nativeSha256': NATIVE}}, 'agent': {'connected': True}}
+                         'homeIntegration': {'directHome': True, 'remoteInputSha256': REMOTE, 'nativeSha256': NATIVE}}, 'agent': {'connected': True}}
         result = {'ok': True, 'exit_code': 0, 'timed_out': False,
                   'output': NATIVE + '  /opt/usr/apps/vetrotvapp/res/wgt/native/dock/tvlauncher-dotnet.dll\n'}
-        report = {}
-        with patch.dict(m.os.environ, {}, clear=True), patch.object(m, 'request_json', side_effect=[status, result]) as request:
+        helper = dict(result, output=REMOTE + '  /opt/usr/apps/vetrotvapp/res/wgt/payload/SamsungTvRemoteInputAgent.dll\n')
+        report = {'remoteInputSha256': REMOTE}
+        with patch.dict(m.os.environ, {}, clear=True), patch.object(m, 'request_json', side_effect=[status, result, helper]) as request:
             m.verify_running('192.0.2.10', REV, NATIVE, report)
         self.assertTrue(report['runningServiceVerified'])
         self.assertTrue(report['installedNativeHashVerified'])
+        self.assertTrue(report['installedRemoteInputHashVerified'])
+        for invalid in [dict(helper, output=''), dict(helper, output=NATIVE + '  /wrong-helper.dll\n')]:
+            with patch.object(m, 'request_json', side_effect=[status, result, invalid]), self.assertRaises(m.Stop):
+                m.verify_running('192.0.2.10', REV, NATIVE, {'remoteInputSha256': REMOTE})
         command = request.call_args_list[1].args[1]['cmd']
         self.assertIn('sha256sum', command)
         self.assertNotIn('kill', command)
@@ -216,10 +223,10 @@ class InstallerTests(unittest.TestCase):
             with patch.object(m.time, 'monotonic', side_effect=[0, 1, 301]), patch.object(m.time, 'sleep'), \
                     patch.dict(m.os.environ, {}, clear=True), patch.object(m, 'request_json', return_value=bad) as request, \
                     self.assertRaises(m.Stop):
-                m.verify_running('192.0.2.10', REV, NATIVE, {})
+                m.verify_running('192.0.2.10', REV, NATIVE, {'remoteInputSha256': REMOTE})
             self.assertEqual(request.call_count, 1)
         with patch.dict(m.os.environ, {}, clear=True), patch.object(m, 'request_json', side_effect=[status, dict(result, output='')]), self.assertRaises(m.Stop):
-            m.verify_running('192.0.2.10', REV, NATIVE, {})
+            m.verify_running('192.0.2.10', REV, NATIVE, {'remoteInputSha256': REMOTE})
 
 
 if __name__ == '__main__':

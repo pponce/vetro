@@ -48,10 +48,16 @@ assert.equal(bleParsed[3].selectable,false);
   const filtered=await bridge.start('Smart Control','filter',['67']);
   assert.equal(filtered.policy.connected,true);
   assert.equal(filtered.policy.node,'/dev/input/event4');
+  await new Promise(r=>setTimeout(r,40));
+  bridge.stop();
+  const homeOnly=await bridge.start('Smart Control','filter',[],null,true);
+  assert.equal(homeOnly.policy.connected,true,'explicit direct Home can use the existing filter without other remaps');
+  assert.deepEqual(homeOnly.policy.blocked,[],'Home is not swallowed unconditionally by the token list');
+  await new Promise(r=>setTimeout(r,40));
   bridge.stop();
   authMode='observe';
   bad=true;await assert.rejects(bridge.start('Smart Control','observe',[]),/authentication/);assert.equal(bridge.status().policy.mode,'off');
-  assert.equal(commands.filter(x=>x.includes('nohup')).length,3);
+  assert.equal(commands.filter(x=>x.includes('nohup')).length,4);
   console.log('PASS physical input: exact devices, own forwarding device skipped, authenticated events, stop, reject invalid MAC');
  }finally{bridge.stop();if(socket)socket.destroy();}
 })().catch(e=>{console.error(e);process.exitCode=1});

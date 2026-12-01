@@ -69,6 +69,7 @@ var dock = new dockModule.Dock({execute: agentExecute, build: nativeBuild, port:
     // Vol/123 switched, or the launcher mode changed: the bridge restarts with the new key list, and Vetro UI turns the
     // remote interception on (or back off, if it had turned it on itself) when its keys need it.
     onVolumeChange: function () { stopInput('keys'); return vetroUiInput(); },
+    directHomeStatus: function () { return directHomeStatus(); },
     onMotionChange: function () { tuner.writeFeatures(); },
     home: {
         restore: function () { return applySamsungHome(false); }
@@ -1274,6 +1275,16 @@ function saveInputPreference(preference){
     var previous=remapStore.input;remapStore.input=preference;
     if(!saveRemap()){remapStore.input=previous;throw new Error('Remote setting could not be saved to disk');}
 }
+function directHomeEnabled(){var s=dock.readState();return s.directHome===true&&s.enabled===true&&!s.customApp;}
+function directHomeStatus(){
+    var enabled=directHomeEnabled(), s=physical?physical.status():{policy:{},events:[]}, p=s.policy;
+    var connected=enabled&&p.connected&&p.mode==='filter'&&!inputPaused;
+    var events=s.events||[], last=null;
+    for(var i=events.length-1;i>=0;i--)if(events[i].code===63&&events[i].value===1){last=events[i];break;}
+    return {configured:dock.readState().directHome===true,eligible:enabled,filterConnected:!!connected,
+        lastHomeDelivery:connected&&last?last.decision:null,
+        message:!enabled?'Applies when the Vetro overlay and direct interception are on.':!connected?'Inactive: select your remote and enable interception in Remapper.':!last?'Remote connected. Press Home to check direct delivery.':last.decision==='direct-home'?'The last Home press was delivered directly.':'The last Home press used ordinary handling; direct delivery was unavailable.'};
+}
 function inputTokens(){return volumeKeys.withTokens(remapStore.rules.filter(function(r){return r.enabled&&r.trigger.type==='physical'&&r.trigger.value!=='63';}).map(function(r){return r.trigger.value;}),keyFlags());}
 var vetroUi=require('./vetro-ui.js'),vetroUiInputProblem=null;
 // Vetro UI's keys need the remote interception. It is switched on here only when one of its parts is switched on (or the launcher
@@ -1286,7 +1297,7 @@ function vetroUiInput(){
     if(!wants){
         vetroUiInputProblem=null;
         var own=remapStore.rules.some(function(r){return r.enabled&&r.trigger.type==='physical'&&r.trigger.value!=='63';});
-        if(pref.enabled&&pref.auto&&!own){try{saveInputPreference({enabled:false});}catch(e){}stopInput('auto-off');}
+        if(pref.enabled&&pref.auto&&!own&&!directHomeEnabled()){try{saveInputPreference({enabled:false});}catch(e){}stopInput('auto-off');}
         return Promise.resolve(false);
     }
     if(inputPreference().enabled)return Promise.resolve(true);
@@ -1298,7 +1309,7 @@ function vetroUiInput(){
         if(!device)throw new Error(candidates.length?'More than one remote was found: choose yours in the Remapper and turn the interception on there.':'No remote was found to listen to.');
         var still=keyFlags();if(!still.volume&&!still.pad)return null;   // switched off again while the remotes were being listed
         stopInput('vetro-ui');
-        return physical.start(device.node,'filter',inputTokens(),list);
+        return physical.start(device.node,'filter',inputTokens(),list,directHomeEnabled());
     }).then(function(status){
         if(!status)return false;
         saveInputPreference({enabled:true,device:status.policy.device,node:status.policy.node,auto:true});
@@ -1309,7 +1320,7 @@ function restoreInput(){
     if(!serviceOwner)return;    // a second copy of the service never touches the remote (see becomeOwner)
     if(inputPaused&&Date.now()-inputSeenAt>INPUT_LISTEN_IDLE_MS){stopInput('listen-idle');inputPaused=false;}
     var preference=inputPreference(),generation=inputGeneration;
-    if(!inputLifecycleActive||!preference.enabled||inputPaused||Date.now()<inputFaultUntil||Date.now()<inputRetryAt||inputRestoring||physical.status().policy.connected||!platform.status().agent.connected||!inputTokens().length)return;
+    if(!inputLifecycleActive||!preference.enabled||inputPaused||Date.now()<inputFaultUntil||Date.now()<inputRetryAt||inputRestoring||physical.status().policy.connected||!platform.status().agent.connected||(!inputTokens().length&&!directHomeEnabled()))return;
     inputRestoring=true;inputNote('restore');
     physical.inventory().then(function(list){
         if(!inputLifecycleActive||generation!==inputGeneration||inputPaused||Date.now()<inputFaultUntil||inputPreference()!==preference)return;
@@ -1318,12 +1329,12 @@ function restoreInput(){
         // Several interfaces share the name: the one that advertises keys, and if more than one does, the saved node among them.
         var device=candidates.length===1?candidates[0]:keyed.length===1?keyed[0]:keyed.find(function(d){return d.node===preference.node;})||null;
         if(!device)throw new Error('Saved physical remote is unavailable');
-        return physical.start(device.node,'filter',inputTokens(),list);
+        return physical.start(device.node,'filter',inputTokens(),list,directHomeEnabled());
     }).then(function(){if(generation===inputGeneration){inputError=null;inputRetryReset();}}).catch(function(e){inputNote('failed',e.message);if(generation===inputGeneration){inputError=e.message;inputRetryFailed();}}).finally(function(){if(generation===inputGeneration)inputRestoring=false;});
 }
 function stopInput(why){inputNote('stop',why||'other');volumeRepeat.stop();++inputGeneration;inputRestoring=false;inputObservers.forEach(function(b){b.stop();});inputObservers=[];physical.stop();}
 function inputSnapshot(){
-    if(!inputObservers.length)return Object.assign({},physical.status(),{preference:inputPreference()});
+    if(!inputObservers.length)return Object.assign({},physical.status(),{preference:inputPreference(),directHome:directHomeStatus()});
     var events=[],connected=false,errors=[];
     inputObservers.forEach(function(b){var s=b.status();events=events.concat(s.events);connected=connected||s.policy.connected;if(s.error)errors.push(s.error);});
     events.sort(function(a,b){return a.time_seconds-b.time_seconds||a.time_microseconds-b.time_microseconds;});
@@ -1355,7 +1366,7 @@ function handleInput(req,res){
         }
         if(p.device==='auto')return serveJson(res,{error:'select the detected node before intercepting'},400);
         stopInput('request');var requestGeneration=inputGeneration;
-        physical.start(p.device,p.mode,tokens).then(function(status){
+        physical.start(p.device,p.mode,tokens,null,directHomeEnabled()).then(function(status){
             if(!inputLifecycleActive)throw new Error('Input request cancelled');
             if(requestGeneration!==inputGeneration)throw superseded();
             if(p.mode==='filter'){saveInputPreference({enabled:true,device:status.policy.device,node:status.policy.node});inputPaused=false;}

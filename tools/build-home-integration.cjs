@@ -15,9 +15,12 @@ const compiled = path.join(root, 'dock', 'bin', 'Release', 'netcoreapp3.1');
 const native = fs.readFileSync(path.join(compiled, 'tvlauncher-dotnet.dll'));
 const runtime = fs.readFileSync(path.join(compiled, 'tvlauncher-dotnet.runtimeconfig.json'));
 assert.equal(JSON.parse(runtime).runtimeOptions.tfm, 'netcoreapp3.1');
-for (const marker of ['HomeKeyHandler', 'HomeCloseGuard', 'HomeGesture', 'DoubleHomeSettings', 'EcoreChildProcess']) {
+for (const marker of ['DirectHomeInput', 'HomeKeyHandler', 'HomeCloseGuard', 'HomeGesture', 'DoubleHomeSettings', 'EcoreChildProcess']) {
     assert.ok(native.includes(Buffer.from(marker)), 'Fresh launcher is missing ' + marker);
 }
+const helperDir = path.join(root, 'rooting', 'remote-input-build', 'bin', 'Release', 'netcoreapp3.1');
+const helper = fs.readFileSync(path.join(helperDir, 'SamsungTvRemoteInputAgent.dll'));
+assert.ok(helper.includes(Buffer.from('DirectHomeRouter')), 'Fresh remote helper is missing direct Home routing');
 const sha256 = data => crypto.createHash('sha256').update(data).digest('hex');
 const files = require('../rooting/build.cjs').collectIntegration();
 const byName = new Map(files.map(f => [decodeURIComponent(f.uri), f]));
@@ -35,15 +38,16 @@ assert.equal(info.version, '0.7.3');
 assert.equal(info.sourceRevision, revision);
 assert.equal(info.sourceDirty, false);
 info.homeIntegration = {baseline: '58970ce1f88a4bc87a4544f7386f692c66c7e2d2',
-    prs: [113, 117, 118, 119, 167], nativeSha256: sha256(native)};
+    prs: [113, 117, 118, 119, 167], directHome: true, remoteInputSha256: sha256(helper), nativeSha256: sha256(native)};
 byName.get('service/build-info.js').data = Buffer.from("'use strict';\nmodule.exports = " + JSON.stringify(info) + ';\n');
+byName.get('payload/SamsungTvRemoteInputAgent.dll').data = helper;
 byName.get('native/dock/tvlauncher-dotnet.dll').data = native;
 byName.get('native/dock/tvlauncher-dotnet.runtimeconfig.json').data = runtime;
 const packageName = 'vetro-home-integration-unsigned.wgt';
 const bytes = require('../app/build.cjs').zip(files);
 const manifest = {format: 'vetro-home-integration-v1', version: info.version, sourceRevision: revision,
     sourceDirty: false, baseline: info.homeIntegration.baseline, prs: info.homeIntegration.prs,
-    packageName, packageSha256: sha256(bytes), nativeSha256: sha256(native),
+    packageName, packageSha256: sha256(bytes), directHome: true, remoteInputSha256: sha256(helper), nativeSha256: sha256(native),
     files: Object.fromEntries(files.map(f => [decodeURIComponent(f.uri), sha256(f.data)]))};
 fs.mkdirSync(out, {recursive: true});
 for (const [name, data] of [[packageName, bytes], ['manifest.json', JSON.stringify(manifest, null, 2) + '\n'],
