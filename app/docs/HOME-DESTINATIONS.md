@@ -8,7 +8,13 @@ Choose **Home destination** in Launcher or Remapper. Both editors show the same 
 
 Samsung Home remains installed and enabled in every mode. The modes are mutually exclusive. A failed change attempts to restore the previous mode and reports if restoration could not be confirmed.
 
-Vetro’s overlay and Custom launcher mode use the native Home-key claim after a physical Home press has been seen. The first press after launcher startup can still expose Samsung Home briefly. The close guard remains active on that path.
+Vetro’s overlay and Custom launcher mode use the native Home-key claim after a physical Home press has been seen. The first press after launcher startup can still expose Samsung Home briefly. Custom launcher mode keeps its close guard. For the Vetro overlay, **Close Samsung Home on Home press** controls that guard and defaults to on.
+
+## Samsung Home close behavior
+
+For the Vetro overlay, turn **Close Samsung Home on Home press** off to skip closing Samsung Home during native Home handling. The native Home-key claim remains enabled. Saving this preference restarts the overlay; a failed change attempts to restore the previous preference and launcher. Samsung Home may still appear before the native claim takes effect, so check the first press separately from later presses.
+
+**Close idle Samsung Home** independently controls cleanup after standby and inactivity. Neither switch disables Samsung Home. Closing Samsung Home when the overlay is first enabled, and the one-time background cleanup after TV startup, are separate operations. Direct Home interception bypasses the Home-press guard regardless of this preference. Custom launcher mode keeps its own native guard.
 
 ## Direct Home interception
 

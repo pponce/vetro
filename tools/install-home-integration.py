@@ -16,7 +16,6 @@ import os
 from pathlib import Path
 import platform
 import re
-import select
 import shutil
 import subprocess
 import sys
@@ -29,7 +28,7 @@ import zipfile
 
 REPO = 'pponce/vetro'
 API = 'https://api.github.com/repos/' + REPO
-BRANCH = 'integration/direct-home-fallback-0.7.3'
+BRANCH = 'integration/native-home-guard-option-0.7.3'
 BASELINE = '58970ce1f88a4bc87a4544f7386f692c66c7e2d2'
 CLI_VERSION = '3.2.0-beta+48a04324a1981b0712690729b2f3d58755db8395'
 ARTIFACT = 'vetro-home-integration-unsigned'
@@ -355,50 +354,115 @@ def attempt_mode(attempt, revision, tv):
     return 'verify'
 
 
-def wait_for_enter(message, seconds=600):
-    print(message, flush=True)
-    require(sys.stdin.isatty(), 'Interactive terminal required. Rerun in the Mint SSH terminal to verify.')
-    ready, _, _ = select.select([sys.stdin], [], [], seconds)
-    require(bool(ready) and sys.stdin.readline() != '', 'Verification paused; rerun this script to resume without reinstalling.')
+def parse_install_result(output):
+    """CLI JSON may follow the SDB engine's console log. Never persist raw output."""
+    if isinstance(output, bytes):
+        output = output.decode('utf-8', errors='replace')
+    text = (output or '').lstrip('\ufeff')
+    if len(text) > 1024 * 1024:
+        return {}, 'oversized'
+    try:
+        value = json.loads(text)
+        if isinstance(value, dict) and isinstance(value.get('ok'), bool):
+            return value, 'json'
+    except ValueError:
+        pass
+    candidates = []
+    decoder = json.JSONDecoder()
+    for match in re.finditer(r'(?m)^\s*\{', text):
+        try:
+            value, _ = decoder.raw_decode(text, text.index('{', match.start()))
+        except ValueError:
+            continue
+        if isinstance(value, dict) and isinstance(value.get('ok'), bool):
+            candidates.append(value)
+    return (candidates[0], 'json-after-log') if len(candidates) == 1 else ({}, 'unresolved')
+
+
+def submit_install(command, report):
+    try:
+        result = run(command, timeout=360)
+        output = result.stdout
+        report['cliExitCode'] = result.returncode
+        report['cliTimedOut'] = False
+    except subprocess.TimeoutExpired as error:
+        output = error.stdout
+        report['cliExitCode'] = None
+        report['cliTimedOut'] = True
+    answer, kind = parse_install_result(output)
+    report['cliResultFormat'] = kind
+    report['cliOutputLength'] = len(output or '')
+    # Fixed fields only: stdout can contain signing details, TV IDs, or addresses.
+    report['cliReportedOk'] = answer.get('ok') if isinstance(answer.get('ok'), bool) else None
+    mismatch = any(answer.get(k) not in (None, wanted) for k, wanted in
+                   [('appId', 'vetrotvapp.app'), ('packageId', 'vetrotvapp')])
+    report['cliIdentityMismatch'] = mismatch
+    report['cliInstallConfirmed'] = (report['cliExitCode'] == 0 and answer.get('ok') is True
+                                     and answer.get('appId') == 'vetrotvapp.app'
+                                     and answer.get('packageId') == 'vetrotvapp')
+    report['launchConfirmed'] = report['cliInstallConfirmed'] and answer.get('launched') is True
 
 
 def verify_running(tv, revision, native_sha, report):
     remote_sha = report.get('remoteInputSha256')
     require(isinstance(remote_sha, str) and re.fullmatch(r'[a-f0-9]{64}', remote_sha), 'Expected remote helper checksum is missing.')
     deadline = time.monotonic() + 300
+    progress = None
     while time.monotonic() < deadline:
         try:
             status = vetro_json(tv, '/status', timeout=10)
+            info = status.get('app') or {}
+            report['runningRevision'] = info.get('sourceRevision')
+            report['rootConnected'] = (status.get('agent') or {}).get('connected') is True
+            stage = 'Waiting for the installed Vetro service and root connection. Open Vetro on the TV if needed.'
+            if info.get('sourceRevision') == revision and report['rootConnected']:
+                require(info.get('sourceDirty') is False and info.get('homeIntegration', {}).get('nativeSha256') == native_sha
+                        and info.get('homeIntegration', {}).get('directHome') is True
+                        and info.get('homeIntegration', {}).get('remoteInputSha256') == remote_sha,
+                        'Running package metadata does not match the prepared integration.')
+                for key, relative, expected in [
+                        ('installedNativeHashVerified', 'native/dock/tvlauncher-dotnet.dll', native_sha),
+                        ('installedRemoteInputHashVerified', 'payload/SamsungTvRemoteInputAgent.dll', remote_sha)]:
+                    if report.get(key):
+                        continue
+                    command = ('for p in /opt/usr/home/owner/apps_rw/vetrotvapp/res/wgt/' + relative +
+                               ' /opt/usr/apps/vetrotvapp/res/wgt/' + relative +
+                               '; do if [ -f "$p" ]; then sha256sum "$p"; fi; done')
+                    result = vetro_json(tv, '/exec', {'cmd': command}, timeout=30)
+                    hashes = re.findall(r'(?m)^([a-f0-9]{64})\s+/', result.get('output') or result.get('stdout') or '')
+                    require(result.get('ok') is True and result.get('exit_code') == 0 and not result.get('timed_out')
+                            and bool(hashes) and set(hashes) == {expected},
+                            'Running service matches, but the installed native payload hash was not confirmed: ' + relative)
+                    report[key] = True
+                dock = vetro_json(tv, '/dock', timeout=20)
+                report['launcherMode'] = dock.get('mode')
+                report['launcherRunning'] = dock.get('running')
+                report['launcherRuntimeBuild'] = dock.get('runtimeBuild')
+                report['launcherRuntimePid'] = dock.get('runtimeBuildPid')
+                active = (dock.get('mode') in ('vetro', 'custom') and dock.get('running') is True
+                          and dock.get('runtimeBuildMatches') is True
+                          and dock.get('runtimeBuild') == info.get('version', '') + '+' + revision
+                          and type(dock.get('pid')) is int and dock['pid'] > 0
+                          and dock.get('runtimeBuildPid') == dock['pid'])
+                off = (dock.get('mode') == 'off' and dock.get('enabled') is False
+                       and not dock.get('customApp') and dock.get('running') is False)
+                report['runningNativeBuildVerified'] = active
+                report['launcherIntentionallyOff'] = off
+                if active or off:
+                    report['runningServiceVerified'] = True
+                    report['installationConfirmed'] = True
+                    return
+                stage = 'New service and installed files verified. Waiting for launcher supervision to start the matching build.'
+            if stage != progress:
+                print(stage, flush=True)
+                progress = stage
         except urllib.error.HTTPError as error:
-            raise Stop('Vetro status access was refused; no reinstallation was attempted.') from None
-        except (urllib.error.URLError, TimeoutError, ConnectionError):
-            time.sleep(5)
-            continue
-        info = status.get('app') or {}
-        report['runningRevision'] = info.get('sourceRevision')
-        report['rootConnected'] = (status.get('agent') or {}).get('connected') is True
-        if info.get('sourceRevision') == revision and report['rootConnected']:
-            require(info.get('sourceDirty') is False and info.get('homeIntegration', {}).get('nativeSha256') == native_sha
-                    and info.get('homeIntegration', {}).get('directHome') is True
-                    and info.get('homeIntegration', {}).get('remoteInputSha256') == remote_sha,
-                    'Running package metadata does not match the prepared integration.')
-            command = 'for p in /opt/usr/home/owner/apps_rw/vetrotvapp/res/wgt/native/dock/tvlauncher-dotnet.dll /opt/usr/apps/vetrotvapp/res/wgt/native/dock/tvlauncher-dotnet.dll; do if [ -f "$p" ]; then sha256sum "$p"; fi; done'
-            result = vetro_json(tv, '/exec', {'cmd': command}, timeout=30)
-            text = result.get('output') or result.get('stdout') or ''
-            hashes = re.findall(r'(?m)^([a-f0-9]{64})\s+/', text)
-            require(result.get('ok') is True and result.get('exit_code') == 0 and not result.get('timed_out')
-                    and bool(hashes) and set(hashes) == {native_sha}, 'Service revision matches, but the installed launcher file hash was not confirmed.')
-            command = 'for p in /opt/usr/home/owner/apps_rw/vetrotvapp/res/wgt/payload/SamsungTvRemoteInputAgent.dll /opt/usr/apps/vetrotvapp/res/wgt/payload/SamsungTvRemoteInputAgent.dll; do if [ -f "$p" ]; then sha256sum "$p"; fi; done'
-            helper = vetro_json(tv, '/exec', {'cmd': command}, timeout=30)
-            hashes = re.findall(r'(?m)^([a-f0-9]{64})\s+/', helper.get('output') or helper.get('stdout') or '')
-            require(helper.get('ok') is True and helper.get('exit_code') == 0 and not helper.get('timed_out')
-                    and bool(hashes) and set(hashes) == {remote_sha}, 'The installed remote helper checksum was not confirmed.')
-            report['installedRemoteInputHashVerified'] = True
-            report['runningServiceVerified'] = True
-            report['installedNativeHashVerified'] = True
-            return
+            if error.code not in (408, 429, 500, 502, 503, 504):
+                raise Stop('Vetro verification access was refused; no reinstallation was attempted.') from None
+        except (urllib.error.URLError, TimeoutError, ConnectionError, json.JSONDecodeError):
+            pass  # A service reload can interrupt any verification request.
         time.sleep(5)
-    raise Stop('The requested running revision and connected root were not confirmed. Rerun after opening Vetro; the install will not repeat.')
+    raise Stop('The running build was not fully confirmed. Open Vetro and rerun to verify without reinstalling. A TV restart is a fallback only if Vetro cannot load the new service or connect to root.')
 
 
 def main():
@@ -448,7 +512,7 @@ def main():
             report['priorInstallAttemptFound'] = True
             require(not args.check_only, 'An install is already recorded. Rerun without --check-only to verify it.')
             print('An installation was already submitted. This run only verifies it.', flush=True)
-            wait_for_enter('Open Vetro after a full TV restart. Wait for root to connect, then press Enter here.')
+            print('Keep the TV on. Open Vetro if needed; verification starts now without a required TV restart.', flush=True)
         else:
             print('Checking the exact integration revision and successful build...', flush=True)
             verify_ci(args.revision, args.ci_run)
@@ -482,31 +546,24 @@ def main():
                                 'packageSha256': manifest['packageSha256'], 'startedAt': stamp})
             report['installAttemptedThisRun'] = True
             print('Signing and installing once through ' + report['installationTransport'] + '. Keep the TV on...', flush=True)
-            result = run(install_command(cli, package, args.tv, args.local_ip, duid), timeout=360)
-            report['cliExitCode'] = result.returncode
-            try:
-                answer = json.loads(result.stdout)
-            except ValueError:
-                answer = {}
-            report['installationConfirmed'] = (result.returncode == 0 and answer.get('ok') is True
-                                               and answer.get('appId') == 'vetrotvapp.app'
-                                               and answer.get('packageId') == 'vetrotvapp')
-            report['launchConfirmed'] = answer.get('launched') is True
+            submit_install(install_command(cli, package, args.tv, args.local_ip, duid), report)
             report['signingProfileUnchanged'] = certificate_files(profile) == certificate_before
-            require(report['installationConfirmed'], 'Install result is unresolved. Do not uninstall or repeat it; restart the TV and rerun this script to verify.')
-            require(report['signingProfileUnchanged'], 'Install accepted, but the signing profile changed unexpectedly. Retain this report.')
-            print('INSTALLED. The running service still needs to be checked after a full restart.', flush=True)
-            wait_for_enter('Open Vetro once, then unplug the TV for 30 seconds. Turn it on, wait about 90 seconds, and open Vetro again. Keep Developer Mode Host PC IP at 127.0.0.1. Press Enter here when ready.')
-        print('Verifying the running revision, connected root and installed launcher hash...', flush=True)
+            require(report['signingProfileUnchanged'], 'Signing profile changed unexpectedly. Retain this report.')
+            require(not report['cliIdentityMismatch'], 'CLI reported an unexpected application identity. Retain this report.')
+            if report['cliInstallConfirmed']:
+                print('CLI accepted the installation. Checking the running build while the TV stays on...', flush=True)
+            else:
+                print('CLI result is inconclusive. Checking what is running; the installation will not be submitted again.', flush=True)
+        print('Keep the TV on. Open Vetro if needed. Verifying service, root, installed files and active launcher...', flush=True)
         verify_running(args.tv, args.revision, native_sha, report)
         success = True
-        print('VERIFIED: the combined revision is running, root is connected, and the installed launcher and remote helper match. Home behavior still needs your short TV check.', flush=True)
+        print('VERIFIED: the requested service is running, root is connected, both native files match, and the launcher is ' + ('running the matching build.' if report.get('runningNativeBuildVerified') else 'switched off.') + ' Home behavior still needs your TV check.', flush=True)
     except (Exception, KeyboardInterrupt) as error:
         message = str(error) if isinstance(error, Stop) else type(error).__name__
         report['errors'].append(message)
         print('STOPPED: ' + message, flush=True)
         if report['installAttemptedThisRun'] or report.get('priorInstallAttemptFound'):
-            print('The recorded install will not be repeated. Rerun to verify after the TV restart.', flush=True)
+            print('The recorded install will not be repeated. Open Vetro and rerun to verify; do not uninstall or repeat the install manually.', flush=True)
     finally:
         if report_path is not None:
             try:

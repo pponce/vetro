@@ -238,7 +238,7 @@ Dock.prototype.readState = function () {
         var s = this.readStateFile();
         var doublePress; try { doublePress = doubleHome.normalize(s && s.doubleHome); } catch (ignored) { doublePress = doubleHome.normalize(null); }
         var shortcut = null; try { shortcut = catalog.homeShortcut(s && s.homeShortcut); } catch (ignored) {}
-        return {directHome: s && s.directHome === true, doubleHome: doublePress, homeShortcut: shortcut, enabled: s && s.enabled === true, since: typeof s.since === 'number' ? s.since : null, fixTizenTube: s && s.fixTizenTube === true,
+        return {closeHomeOnPress: !s || s.closeHomeOnPress !== false, directHome: s && s.directHome === true, doubleHome: doublePress, homeShortcut: shortcut, enabled: s && s.enabled === true, since: typeof s.since === 'number' ? s.since : null, fixTizenTube: s && s.fixTizenTube === true,
             noMotion: s && s.noMotion === true, volumePill: s && s.volumePill === true, volumeEdge: s && VOLUME_EDGES.indexOf(s.volumeEdge) >= 0 ? s.volumeEdge : 'left', numberPad: s && s.numberPad === true, taskManager: stateCards(s).indexOf('tasks') >= 0, cards: stateCards(s), closeIdleHome: s && typeof s.closeIdleHome === 'boolean' ? s.closeIdleHome : true, row: cleanRow(s && s.row), autorunWas: s && s.autorunWas === 1 ? 1 : null,
             customApp: s && typeof s.customApp === 'string' && APP_ID_RE.test(s.customApp) ? s.customApp : null,
             customSince: s && typeof s.customSince === 'number' ? s.customSince : null,
@@ -258,7 +258,7 @@ Dock.prototype.readState = function () {
             hideTvSource: s && s.hideTvSource === true,
             // The store pill of All apps: TV-Store when it is installed (the default), or Samsung's store.
             appStore: s && s.appStore === 'samsung' ? 'samsung' : 'tvstore'};
-    } catch (e) { return {directHome: false, doubleHome: doubleHome.normalize(null), homeShortcut: null, enabled: false, since: null, fixTizenTube: false, noMotion: false, volumePill: false, volumeEdge: 'left', numberPad: false, taskManager: false, cards: [], closeIdleHome: true, shownCards: null, row: null, autorunWas: null, customApp: null, customSince: null, customHomeDisabled: false,
+    } catch (e) { return {closeHomeOnPress: true, directHome: false, doubleHome: doubleHome.normalize(null), homeShortcut: null, enabled: false, since: null, fixTizenTube: false, noMotion: false, volumePill: false, volumeEdge: 'left', numberPad: false, taskManager: false, cards: [], closeIdleHome: true, shownCards: null, row: null, autorunWas: null, customApp: null, customSince: null, customHomeDisabled: false,
         showHomeSources: this.legacy('home'), useSourceImages: this.legacy('images'), connectedSourcesOnly: false, hideTvSource: false, appStore: 'tvstore'}; }
 };
 
@@ -451,14 +451,19 @@ Dock.prototype.bootSettled = function () {
 
 Dock.prototype.statusNow = function () {
     var self = this, state = this.readState();
-    var base = {directHome: state.directHome, directHomeStatus: this.directHomeStatus(), doubleHome: state.doubleHome, homeShortcut: state.homeShortcut, homeLabelMax: catalog.HOME_LABEL_MAX, installed: this.installed(), enabled: state.enabled, since: state.since, busy: this.busy,
+    var base = {closeHomeOnPress: state.closeHomeOnPress, directHome: state.directHome, directHomeStatus: this.directHomeStatus(), doubleHome: state.doubleHome, homeShortcut: state.homeShortcut, homeLabelMax: catalog.HOME_LABEL_MAX, installed: this.installed(), enabled: state.enabled, since: state.since, busy: this.busy,
         error: this.lastError, failures: this.failures, homePictureClears: this.homePictureClears || 0, homePictureAgoSeconds: this.homePictureAt ? Math.round((this.now() - this.homePictureAt) / 1000) : null, apps: this.lastCatalog, fixTizenTube: state.fixTizenTube, noMotion: state.noMotion, volumePill: state.volumePill, volumeEdge: state.volumeEdge, numberPad: state.numberPad, taskManager: state.taskManager, cards: this.cardsEffective(state), cardChoices: this.cardChoices(), cardShards: this.cardShards(), cardsPaused: this.cardsPaused(state), maxCards: MAX_CARDS, closeIdleHome: state.closeIdleHome, idleHomeClears: this.idleHomeClears || 0, rowCustomised: !!state.row, showHomeSources: state.showHomeSources, useSourceImages: state.useSourceImages, connectedSourcesOnly: state.connectedSourcesOnly, hideTvSource: state.hideTvSource, appStore: state.appStore, autorunSwitchedOff: state.autorunWas === 1,
         mode: state.customApp ? 'custom' : state.enabled ? 'vetro' : 'off', customApp: state.customApp, customSince: state.customSince,
         customHomeDisabled: state.customHomeDisabled,
         entries: this.entries(), inputs: this.inputEntries(), lastShardLaunch: this.lastShardLaunch, bootTimeline: this.timeline,
         runningCheck: this.cheapBroken ? 'full' : 'cheap'};   // which check the supervision uses (see runningNow)
     return this.probe().then(function (p) {
-        return Object.assign(base, {running: p.running, pid: p.pid, samsungHome: p.samsungHome, log: p.log});
+        // Read after the probe: supervision may have recorded a replacement while it ran.
+        var current = self.readState(), stamp = self.dllStamp();
+        return Object.assign(base, {running: p.running, pid: p.pid, samsungHome: p.samsungHome, log: p.log,
+            runtimeBuild: current.build || null, runtimeBuildPid: current.buildPid || null,
+            runtimeBuildMatches: !!(p.running && typeof p.pid === 'number' && p.pid === current.buildPid &&
+                self.build && current.build === self.build && stamp && current.dllStamp === stamp)});
     }).catch(function (e) {
         return Object.assign(base, {running: null, pid: null, samsungHome: null, log: '', probeError: e.message});
     });
@@ -523,11 +528,11 @@ Dock.prototype.startScript = function () {
     var args = DLL + ' --apps ' + q(state.customApp ? this.customAppsFile : this.appsFile) + ' --inputs ' + q(this.inputListPath()) +
         (!state.customApp && fs.existsSync(this.allAppsFile) ? ' --all-apps ' + q(this.allAppsFile) : '') +
         // Claim the Home key at the compositor in both Vetro and custom launcher modes (#184), so Samsung's Home no longer
-        // flashes or triggers its transition before the dock or custom Home app appears; the guard stays armed as fallback.
+        // flashes or triggers its transition before the dock or custom Home app appears. The overlay's close guard is optional.
         ' --hidden --claim-home' + (state.customApp ? ' --no-premap --no-warmup --home-launch ' + state.customApp : '') +
         // The launcher calls Vetro for a tile a plugin took over and to save the row: on the port this build answers on.
         (servicePort(this.port) ? ' --service-port ' + servicePort(this.port) : '') +
-        ' --home-code ' + HOME_CODE + ' --kill-on-home ' + HOME_KILL.join(',') + (state.noMotion && !state.customApp ? ' --no-motion' : '') + ' --volume-edge ' + state.volumeEdge +
+        ' --home-code ' + HOME_CODE + (state.customApp || state.closeHomeOnPress !== false ? ' --kill-on-home ' + HOME_KILL.join(',') : '') + (state.noMotion && !state.customApp ? ' --no-motion' : '') + ' --volume-edge ' + state.volumeEdge +
         // The Control center (Down from the apps row) is opt-in: without a card the dock looks and acts as before.
         (!state.customApp && this.cardsArg(state) ? ' --cards ' + this.cardsArg(state) : ' --no-tasks');
     if (!state.customApp && state.doubleHome.enabled) args += state.doubleHome.mode === 'shortcut' ? ' --double-home-shortcut' : ' --double-home-app ' + state.doubleHome.appId;
@@ -1021,6 +1026,28 @@ Dock.prototype.setSourceOption = function (key, on) {
         try { self.writeState(before); } catch (restoreError) { throw new Error(error.message + '; settings restore failed: ' + restoreError.message); }
         return Promise.resolve().then(rebuild).catch(function (restoreError) {
             self.lastError = error.message + '; catalog restore failed: ' + restoreError.message;
+            throw new Error(self.lastError);
+        }).then(function () { throw error; });
+    }).finally(function () { self.busy = false; });
+};
+// The native Home claim stays enabled; only its optional close guard changes.
+Dock.prototype.setCloseHomeOnPress = function (on) {
+    var self = this;
+    if (typeof on !== 'boolean') return Promise.reject(new Error('Invalid Home close preference'));
+    if (this.busy) return Promise.reject(new Error('Another launcher change is in progress'));
+    try { this.validateSourcePreferenceState(); } catch (e) { return Promise.reject(e); }
+    var before = this.readState();
+    if (before.closeHomeOnPress === on) return this.status();
+    try { this.patchState({closeHomeOnPress: on}); } catch (e) { return Promise.reject(e); }
+    this.busy = true; this.lastError = null;
+    function apply() { return before.enabled && !before.customApp ? self.launch() : Promise.resolve(); }
+    return Promise.resolve().then(apply).then(function () {
+        if (self.readState().closeHomeOnPress !== on) throw new Error('Home close preference readback failed');
+        return self.status();
+    }).catch(function (error) {
+        try { self.writeState(before); } catch (restoreError) { throw new Error(error.message + '; settings restore failed: ' + restoreError.message); }
+        return Promise.resolve().then(apply).catch(function (restoreError) {
+            self.lastError = error.message + '; launcher restore failed: ' + restoreError.message;
             throw new Error(self.lastError);
         }).then(function () { throw error; });
     }).finally(function () { self.busy = false; });

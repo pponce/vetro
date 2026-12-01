@@ -2,11 +2,13 @@
 
 This branch combines Home duplicate-delivery handling, supervised close completion,
 configurable Home shortcuts and assignments, double-press destinations, and optional
-direct Home interception on Vetro 0.7.3. Source checks compile the TV launcher and
+direct Home interception and a configurable native Home close guard on Vetro 0.7.3. Source checks compile the TV launcher and
 remote input helper and publish a full unsigned WGT, a
 manifest with every packaged file's checksum, and the source commit.
 
-Native Home handling retains its close guard. Direct Home interception uses the
+Native Home handling retains its close guard by default. For the overlay,
+**Close Samsung Home on Home press** can disable that guard while leaving the
+native Home-key claim enabled. Saving restarts the overlay. Direct Home interception uses the
 selected Remapper filter to deliver Home directly to the Vetro overlay without
 arming that guard. Close idle Samsung Home controls a separate cleanup operation.
 Direct interception defaults to off and requires a connected, actively filtered
@@ -51,15 +53,23 @@ the project, downloading a checksum-verified local .NET SDK if needed. It signs 
 submits the package once, preserving its original identity. It never uninstalls Vetro,
 resets settings, creates signing certificates, or restarts the TV automatically.
 
-After installation, follow the terminal prompt to open Vetro and restart the TV.
-Verification checks the running service commit, root connection, and installed
-launcher and remote-helper checksums. If Vetro requires pairing, enter its TV pairing code only in the
+After installation, leave the TV on and open Vetro if needed. Verification runs
+automatically for up to five minutes; no TV restart is required in advance. It checks
+the running service commit, root connection, and installed launcher and remote-helper
+checksums. For an active launcher it also checks the build and PID recorded by
+launcher supervision against the current process and DLL stamp. An intentionally
+disabled launcher is reported as off, rather than as a verified running process.
+The helper checksum verifies its installed file; physical input behavior still needs
+a remote check. Unrecognized CLI output and command timeouts proceed to this same
+verification without resubmitting the installation. If Vetro requires pairing, enter its TV pairing code only in the
 terminal. Pairing tokens and certificate contents are not saved in the report.
 
 An attempt record prevents automatic duplicate installations. Rerunning after an
 interrupted or uncertain install only verifies it. Retain the resulting report for
-review if installation or verification stops. Manual Home behavior testing follows
-successful verification.
+review if installation or verification stops. If verification times out, open Vetro and rerun to verify only. Restarting the TV
+is a fallback if Vetro cannot load the new service or connect to root. Reports keep
+CLI parsing status and verification evidence, not raw signing output. Manual Home
+behavior testing follows successful verification.
 
 ## Test Home delivery
 
@@ -74,3 +84,18 @@ blink, source-screen transition, or slow reload. Then check the configured doubl
 press, normal remote keys, standby/wake, and recovery after disabling interception.
 Idle cleanup can be tested separately with its own switch on. Leave **Disable
 Samsung Home** off.
+
+## Test native claiming without the close guard
+
+Choose **Toggle Vetro overlay** as the Home destination. Turn **Direct Home interception**,
+**Close Samsung Home on Home press**, and **Close idle Samsung Home** off. Leave
+**Disable Samsung Home** off. The Home-close preference restarts the overlay.
+
+Open Samsung Home, press physical Home once, then repeat after reopening Samsung
+Home. Record the first press separately from subsequent presses and check whether
+Samsung Home remains quick to reopen. This checks native claiming without the
+Home-press close guard; it does not promise Samsung Home will stay open during
+initial overlay enable or TV startup. Double press and ordinary remote keys should
+also be checked. To return to direct interception, switch it on with Remapper's
+physical remote selected and interception active. Turn **Close Samsung Home on
+Home press** on to restore the default guard for any native fallback presses.

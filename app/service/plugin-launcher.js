@@ -101,6 +101,7 @@ function definition(dock, options) {
                 if (p.action === 'refresh') return rebuild();
                 if (p.action === 'fixTizenTube') return dock.setFixTizenTube(p.on);
                 if (p.action === 'noMotion') return dock.setNoMotion(p.on);
+                if (p.action === 'closeHomeOnPress') return dock.setCloseHomeOnPress(p.on);
                 if (p.action === 'directHome') return dock.setDirectHome(p.on);
                 if (p.action === 'closeIdleHome') return dock.setCloseIdleHome(p.on);
                 if (p.action === 'volumePill') return dock.setVolumePill(p.on);

@@ -5,6 +5,7 @@ import io
 import json
 from pathlib import Path
 import tempfile
+import subprocess
 import unittest
 from unittest.mock import patch
 import urllib.error
@@ -113,7 +114,7 @@ class InstallerTests(unittest.TestCase):
                      'target': hashlib.sha256(b'192.0.2.10').hexdigest()})
         args = ['installer', '--project-root', str(self.root), '--tv', '192.0.2.10', '--local-ip', '192.0.2.2',
                 '--revision', REV, '--ci-run', '123', '--report-host', 'tester@192.0.2.2']
-        with patch.object(m.sys, 'argv', args), patch.object(m, 'wait_for_enter'), \
+        with patch.object(m.sys, 'argv', args), \
                 patch.object(m, 'verify_running') as verify, patch.object(m, 'run') as command, \
                 patch.object(m, 'prepare_package') as prepare, patch.object(m, 'verify_ci') as ci, \
                 contextlib.redirect_stdout(io.StringIO()):
@@ -201,17 +202,20 @@ class InstallerTests(unittest.TestCase):
         m._verification_token = None
 
     def test_verify_requires_running_revision_root_and_installed_hash(self):
-        status = {'app': {'sourceRevision': REV, 'sourceDirty': False,
+        status = {'app': {'version': '0.7.3', 'sourceRevision': REV, 'sourceDirty': False,
                          'homeIntegration': {'directHome': True, 'remoteInputSha256': REMOTE, 'nativeSha256': NATIVE}}, 'agent': {'connected': True}}
         result = {'ok': True, 'exit_code': 0, 'timed_out': False,
                   'output': NATIVE + '  /opt/usr/apps/vetrotvapp/res/wgt/native/dock/tvlauncher-dotnet.dll\n'}
         helper = dict(result, output=REMOTE + '  /opt/usr/apps/vetrotvapp/res/wgt/payload/SamsungTvRemoteInputAgent.dll\n')
+        dock = {'mode': 'vetro', 'running': True, 'runtimeBuildMatches': True, 'runtimeBuild': '0.7.3+' + REV, 'runtimeBuildPid': 123, 'pid': 123}
         report = {'remoteInputSha256': REMOTE}
-        with patch.dict(m.os.environ, {}, clear=True), patch.object(m, 'request_json', side_effect=[status, result, helper]) as request:
+        with patch.dict(m.os.environ, {}, clear=True), patch.object(m, 'request_json', side_effect=[status, result, helper, dock]) as request:
             m.verify_running('192.0.2.10', REV, NATIVE, report)
         self.assertTrue(report['runningServiceVerified'])
         self.assertTrue(report['installedNativeHashVerified'])
         self.assertTrue(report['installedRemoteInputHashVerified'])
+        self.assertTrue(report['runningNativeBuildVerified'])
+        self.assertTrue(report['installationConfirmed'])
         for invalid in [dict(helper, output=''), dict(helper, output=NATIVE + '  /wrong-helper.dll\n')]:
             with patch.object(m, 'request_json', side_effect=[status, result, invalid]), self.assertRaises(m.Stop):
                 m.verify_running('192.0.2.10', REV, NATIVE, {'remoteInputSha256': REMOTE})
@@ -227,6 +231,96 @@ class InstallerTests(unittest.TestCase):
             self.assertEqual(request.call_count, 1)
         with patch.dict(m.os.environ, {}, clear=True), patch.object(m, 'request_json', side_effect=[status, dict(result, output='')]), self.assertRaises(m.Stop):
             m.verify_running('192.0.2.10', REV, NATIVE, {'remoteInputSha256': REMOTE})
+
+
+    def test_cli_accepts_one_result_after_device_log_without_saving_log(self):
+        answer = {'ok': True, 'appId': 'vetrotvapp.app', 'packageId': 'vetrotvapp', 'launched': True}
+        raw = json.dumps(answer, indent=2)
+        for output, kind in [(raw, 'json'), ('\ufeff' + raw, 'json'), ('installing[100]\nTV-ID-PRIVATE\n' + raw + '\n', 'json-after-log')]:
+            with self.subTest(kind=kind):
+                self.assertEqual(m.parse_install_result(output), (answer, kind))
+                report = {}
+                with patch.object(m, 'run', return_value=subprocess.CompletedProcess([], 0, output, 'secret')):
+                    m.submit_install(['/cli'], report)
+                self.assertTrue(report['cliInstallConfirmed'])
+                self.assertNotIn('PRIVATE', json.dumps(report))
+                self.assertNotIn('secret', json.dumps(report))
+        for raw in ['', 'not json', '[]', 'null', raw + '\n' + raw]:
+            self.assertEqual(m.parse_install_result(raw)[0], {})
+
+    def test_unknown_timeout_failure_and_wrong_identity_do_not_count_as_cli_confirmation(self):
+        for code, raw in [(0, 'installing[100]'), (1, '{"ok":false}'),
+                          (0, '{"ok":true,"appId":"another.app","packageId":"another"}')]:
+            report = {}
+            with patch.object(m, 'run', return_value=subprocess.CompletedProcess([], code, raw, '')):
+                m.submit_install(['/cli'], report)
+            self.assertFalse(report['cliInstallConfirmed'])
+        self.assertTrue(report['cliIdentityMismatch'])
+        report = {}
+        with patch.object(m, 'run', side_effect=subprocess.TimeoutExpired(['/cli'], 360, output=b'partial')):
+            m.submit_install(['/cli'], report)
+        self.assertTrue(report['cliTimedOut'])
+        self.assertFalse(report['cliInstallConfirmed'])
+
+    def test_native_runtime_must_match_or_be_explicitly_off(self):
+        status = {'app': {'version': '0.7.3', 'sourceRevision': REV, 'sourceDirty': False,
+                         'homeIntegration': {'directHome': True, 'remoteInputSha256': REMOTE, 'nativeSha256': NATIVE}}, 'agent': {'connected': True}}
+        valid = {'mode': 'vetro', 'running': True, 'pid': 123, 'runtimeBuildPid': 123,
+                 'runtimeBuildMatches': True, 'runtimeBuild': '0.7.3+' + REV}
+        off = {'mode': 'off', 'enabled': False, 'running': False, 'customApp': None}
+        for dock in [dict(valid, runtimeBuild='0.7.3+old'), dict(valid, runtimeBuildMatches=False),
+                     dict(valid, runtimeBuildPid=999), dict(valid, running=False), dict(off, running=True), {}]:
+            report = {'remoteInputSha256': REMOTE, 'installedNativeHashVerified': True, 'installedRemoteInputHashVerified': True}
+            with self.subTest(dock=dock), patch.object(m.time, 'monotonic', side_effect=[0, 1, 301]), \
+                    patch.object(m.time, 'sleep'), patch.object(m, 'vetro_json', side_effect=[status, dock]), \
+                    contextlib.redirect_stdout(io.StringIO()), self.assertRaises(m.Stop):
+                m.verify_running('192.0.2.10', REV, NATIVE, report)
+            self.assertFalse(report.get('installationConfirmed', False))
+        report = {'remoteInputSha256': REMOTE, 'installedNativeHashVerified': True, 'installedRemoteInputHashVerified': True}
+        with patch.object(m, 'vetro_json', side_effect=[status, off]):
+            m.verify_running('192.0.2.10', REV, NATIVE, report)
+        self.assertTrue(report['launcherIntentionallyOff'])
+        self.assertFalse(report['runningNativeBuildVerified'])
+
+    def test_verification_retries_service_reload_then_accepts_current_runtime(self):
+        status = {'app': {'version': '0.7.3', 'sourceRevision': REV, 'sourceDirty': False,
+                         'homeIntegration': {'directHome': True, 'remoteInputSha256': REMOTE, 'nativeSha256': NATIVE}}, 'agent': {'connected': True}}
+        dock = {'mode': 'vetro', 'running': True, 'pid': 123, 'runtimeBuildPid': 123,
+                'runtimeBuildMatches': True, 'runtimeBuild': '0.7.3+' + REV}
+        report = {'remoteInputSha256': REMOTE, 'installedNativeHashVerified': True, 'installedRemoteInputHashVerified': True}
+        unavailable = urllib.error.HTTPError('http://192.0.2.10', 503, 'restart', {}, None)
+        with patch.object(m.time, 'sleep'), patch.object(m, 'vetro_json', side_effect=[unavailable, status, dock]):
+            m.verify_running('192.0.2.10', REV, NATIVE, report)
+        self.assertTrue(report['installationConfirmed'])
+
+    def test_main_checks_live_runtime_after_unknown_cli_result_or_timeout(self):
+        args = ['installer', '--project-root', str(self.root), '--tv', '192.0.2.10', '--local-ip', '192.0.2.2',
+                '--revision', REV, '--ci-run', '123', '--report-host', 'tester@192.0.2.2']
+        locator = self.root / 'vetro-install/bin/apps2samsung-beta.path'
+        locator.parent.mkdir(parents=True)
+        cli = self.root / 'cli'; cli.write_text('fixture'); cli.chmod(0o700)
+        locator.write_text(str(cli))
+        manifest = {'nativeSha256': NATIVE, 'remoteInputSha256': REMOTE, 'packageSha256': 'c' * 64}
+        def transport(tv, report): report['installationTransport'] = 'tv-store-relay'
+        def verify(tv, rev, sha, report): report.update(installationConfirmed=True, runningNativeBuildVerified=True)
+        for timeout in [False, True]:
+            with self.subTest(timeout=timeout), patch.object(m.sys, 'argv', args), \
+                    patch.object(m, 'verify_ci'), patch.object(m, 'prepare_package', return_value=(self.root / 'app.wgt', manifest)), \
+                    patch.object(m, 'installation_transport', side_effect=transport), \
+                    patch.object(m, 'checked', side_effect=[m.CLI_VERSION, '{}']), \
+                    patch.object(m, 'partner_profile', return_value=('TESTDUID12345', self.root)), \
+                    patch.object(m, 'certificate_files', return_value={'author': 'hash'}), \
+                    patch.object(m, 'run') as run, patch.object(m, 'verify_running', side_effect=verify) as live, \
+                    contextlib.redirect_stdout(io.StringIO()):
+                if timeout: run.side_effect = subprocess.TimeoutExpired(['/cli'], 360)
+                else: run.return_value = subprocess.CompletedProcess([], 0, 'installing[100]', '')
+                self.assertEqual(m.main(), 0)
+                run.assert_called_once(); live.assert_called_once()
+                # A subsequent invocation uses the ledger and performs no CLI command.
+                run.reset_mock(); live.reset_mock()
+                self.assertEqual(m.main(), 0)
+                run.assert_not_called(); live.assert_called_once()
+            (locator.parents[1] / ('home-integration-073-' + REV[:12]) / 'install-attempt.json').unlink()
 
 
 if __name__ == '__main__':
