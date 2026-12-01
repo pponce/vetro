@@ -47,6 +47,10 @@ __pycache__/
 /dock/**/obj/
 /tuner/**/bin/
 /tuner/**/obj/
+/rooting/remote-input-build/bin/
+/rooting/remote-input-build/obj/
+/rooting/tests/direct-home/bin/
+/rooting/tests/direct-home/obj/
 
 # Design tooling and local firmware dumps
 .impeccable/
