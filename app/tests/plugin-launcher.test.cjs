@@ -15,6 +15,8 @@ const dock = {
     status: o => Promise.resolve({ enabled, preview: !!(o && o.preview) }),
     enable: () => { log.push('enable'); enabled = true; return Promise.resolve({ enabled }); },
     disable: () => { log.push('disable'); enabled = false; return Promise.resolve({ enabled }); },
+    setHomeShortcut: value => { log.push('shortcut:' + (value ? value.appId : 'default')); return Promise.resolve({homeShortcut:value}); },
+    setDoubleHome: value => Promise.resolve({doubleHome:value}),
     refresh: () => { log.push('refresh'); return Promise.resolve({ ok: true }); },
     setCloseHomeOnPress: on => { log.push('home-close:' + on); return Promise.resolve({closeHomeOnPress:on}); },
     setNoMotion: on => { log.push('motion:' + on); return Promise.resolve({ noMotion: on }); },
@@ -52,6 +54,12 @@ const post = (body) => { const r = res(); host.dispatch('launcher', { method: 'P
         post(body); await nextTick(1);
         assert.equal(log[before], entry);
     }
+    let shortcut = post(JSON.stringify({action:'homeShortcut',appId:'GlassHome1.Home',label:'Glass'})); await nextTick(1);
+    assert.deepEqual(shortcut.body.homeShortcut,{appId:'GlassHome1.Home',label:'Glass'});
+    shortcut=post(JSON.stringify({action:'homeShortcut',appId:null}));await nextTick(1);assert.equal(shortcut.body.homeShortcut,null);
+    const doubleHome={enabled:true,mode:'app',appId:'Example.Home'};
+    const doubleReply=post(JSON.stringify({action:'doubleHome',value:doubleHome})); await nextTick(1);
+    assert.deepEqual(doubleReply.body.doubleHome,doubleHome);
     let r = post('{"action":"format"}'); await nextTick(1);
     assert.equal(r.code, 409); assert.deepEqual(r.body, { ok: false, error: 'Invalid dock action' });
     assert.equal(post('null').code, 400);

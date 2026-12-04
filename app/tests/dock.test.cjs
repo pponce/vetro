@@ -636,6 +636,63 @@ function fixture(options) {
         assert.equal(await t.dock.giveUpCustom('the app is gone.'), 'failed');
         assert.equal(told, 2);
     }
+    // The tile uses fresh app eligibility and retains the preference when unavailable.
+    f = fixture();
+    let eligible = true;
+    f.dock.shortcutCheck = async () => ({ok: eligible});
+    const shortcut = {appId: 'GlassHome1.Home', label: 'My Home'};
+    await f.dock.setNameLabels(true);
+    s = await f.dock.setHomeShortcut(shortcut);
+    assert.deepEqual(s.homeShortcut, shortcut);
+    assert.equal(s.nameLabels, true, 'saving the Home tile preserves icon labels');
+    assert.equal(s.enabled, false);
+    assert.ok(s.entries.some(e => e.slug === 'customhome' && e.label === shortcut.label));
+    await f.dock.enable();
+    assert.match(f.dock.startScript(), /--name-labels/);
+    await f.dock.setNoMotion(true);
+    assert.deepEqual(f.dock.readState().homeShortcut, shortcut);
+    eligible = false;
+    await f.dock.refresh();
+    assert.ok(f.dock.entries().some(e => e.slug === 'samsunghome'));
+    assert.deepEqual(f.dock.readState().homeShortcut, shortcut, 'unavailable app keeps saved preference');
+    await assert.rejects(f.dock.setHomeShortcut(shortcut), /installed, enabled/);
+    await assert.rejects(f.dock.setHomeShortcut({appId:'bad;id',label:'Home'}), /Choose/);
+    await assert.rejects(f.dock.setHomeShortcut({appId:shortcut.appId,label:'1234567890123'}), /1–12/);
+    await assert.rejects(f.dock.setHomeShortcut({appId:shortcut.appId,label:'bad\tlabel'}), /1–12/);
+    s = await f.dock.setHomeShortcut(null);
+    assert.equal(s.homeShortcut, null);
+    assert.equal(s.enabled, true);
+    eligible = true;
+    f.tv.homeData = 'unreadable';
+    await assert.rejects(f.dock.setHomeShortcut(shortcut), /empty or unreadable/);
+    assert.equal(f.dock.readState().homeShortcut, null, 'failed catalog write restores the choice');
+    assert.equal(f.dock.readState().nameLabels, true, 'failed Home save preserves icon labels');
+
+    f=fixture();f.dock.shortcutCheck=async()=>({ok:true});
+    await f.dock.writeCatalog();
+    const stockEntries=f.dock.entries();
+    assert.ok(stockEntries.some(e=>e.slug==='samsunghome'),'stock catalog supplies the Home tile');
+    assert.equal(f.dock.readState().doubleHome.enabled,false);
+    const doubleHome={enabled:true,mode:'app',appId:'GlassHome1.Home'};
+    await f.dock.setNameLabels(true);
+    await f.dock.setDoubleHome(doubleHome);
+    assert.deepEqual(f.dock.readState().doubleHome,doubleHome);
+    assert.equal(f.dock.readState().nameLabels,true,'saving double press preserves icon labels');
+    assert.deepEqual(f.dock.entries(),stockEntries,'changing double press preserves the stock catalog and Home tile');
+    assert.match(f.dock.startScript(),/--double-home-app GlassHome1.Home/);
+    assert.match(f.dock.startScript(),/--name-labels/);
+    f.dock.patchState({customApp:'another.Home'});
+    assert.doesNotMatch(f.dock.startScript(),/--double-home-(app|shortcut)/,'inactive in custom mode');
+    f.dock.patchState({customApp:null});
+    await f.dock.setDoubleHome({enabled:true,mode:'shortcut',appId:null});
+    assert.match(f.dock.startScript(),/--double-home-shortcut/);
+    f.dock.shortcutCheck=async()=>({ok:false});
+    await assert.rejects(f.dock.setDoubleHome(doubleHome),/installed, enabled/);
+    assert.equal(f.dock.readState().doubleHome.mode,'shortcut');
+    await f.dock.setDoubleHome({enabled:false,mode:'shortcut',appId:null});
+    assert.doesNotMatch(f.dock.startScript(),/--double-home-(app|shortcut)/);
+    assert.equal(f.dock.readState().nameLabels,true,'disabling double press preserves icon labels');
+
 
     // maintainIdleHome: 10 min idle countdown, no helper respawn loop, foreground reset, post-wake sweep, and setCloseIdleHome toggle.
     {
