@@ -254,6 +254,20 @@ assert.deepEqual(backToVetro, ['disableCustom', 'enable']);
     assert.ok(volStep(p, 'volumeEdge').root === true, 'the Vetro launcher restarts for any edge, even with the bar off');
 }
 
+{
+    const gesture = {enabled: true, mode: 'app', appId: 'Example.Home'};
+    const changed = {...src, dock: {...dock, doubleHome: gesture}};
+    const saved = b.build(changed);
+    assert.deepEqual(saved.sections.launcher.doubleHome, gesture);
+    const plan = b.plan(b.parse(saved), curOf(src));
+    assert.deepEqual(plan.steps.find(s => s.body.action === 'doubleHome').body, {action: 'doubleHome', value: gesture});
+    assert.ok(b.plan(b.parse(saved), curOf({...src, root: false})).blocked.some(s => /Double-press Home/.test(s.label)));
+    delete saved.sections.launcher.doubleHome;
+    assert.ok(!b.plan(b.parse(saved), curOf(changed)).steps.some(s => s.body.action === 'doubleHome'));
+    saved.sections.launcher.doubleHome = {...gesture, appId: 'bad id'};
+    assert.ok(!b.parse(saved).launcher);
+}
+
 // 5. Without root: what needs it is blocked, the rest still loads
 const q = b.plan(b.parse(text), Object.assign(curOf(Object.assign({}, fresh, {root: false, quickOff: undefined, dns: undefined, multiscreen: undefined})), {root: false, hbbtvValue: null}));
 assert.ok(q.steps.length && q.steps.every(s => !s.root));
@@ -283,6 +297,22 @@ assert.ok(q.steps.some(s => s.path === '/remap') && q.steps.some(s => s.path ===
     const tooManyCards = JSON.parse(JSON.stringify(card4File));
     tooManyCards.sections.launcher.cards.push('audio');
     assert.deepEqual(b.parse(JSON.stringify(tooManyCards)).dropped, ['launcher'], '5 cards must drop launcher section');
+}
+
+{
+    const tile = {appId: 'Example.Home', label: 'Home app'};
+    const changed = {...src, dock: {...dock, homeShortcut: tile}};
+    const saved = b.build(changed);
+    assert.deepEqual(saved.sections.launcher.homeShortcut, tile);
+    const plan = b.plan(b.parse(saved), curOf(src));
+    assert.deepEqual(plan.steps.find(s => s.body.action === 'homeShortcut').body, {action: 'homeShortcut', ...tile});
+    assert.ok(b.plan(b.parse(saved), curOf({...src, root: false})).blocked.some(s => /Home shortcut/.test(s.label)));
+    const reset = b.plan(b.parse(file), curOf(changed));
+    assert.deepEqual(reset.steps.find(s => s.body.action === 'homeShortcut').body, {action: 'homeShortcut', appId: null, label: null});
+    delete saved.sections.launcher.homeShortcut;
+    assert.ok(!b.plan(b.parse(saved), curOf(changed)).steps.some(s => s.body.action === 'homeShortcut'));
+    saved.sections.launcher.homeShortcut = {...tile, label: 'too long for the tile'};
+    assert.ok(!b.parse(saved).launcher);
 }
 
 // 6. The routes (service harness: no root agent, empty files)
